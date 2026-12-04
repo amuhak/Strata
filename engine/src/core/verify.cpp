@@ -1070,7 +1070,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
                      (void**) &m_nf_) &&
               mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
-              mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
+              mapped((size_t) T * K * 4 * (size_t) (2 * g.n_layers), (void**) &h_ids_, (void**) &m_ids_) &&
               mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
               mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
               mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
@@ -1080,6 +1080,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
+    ids_stride_ = (int64_t) T * K;
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
@@ -1463,6 +1464,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         bool ok2 = true;
         if (device_plan_)
             ok2 = cudaMalloc((void**) &skip_, 64) == cudaSuccess && cudaMemset(skip_, 0, 64) == cudaSuccess;
+        static const bool skip_hit_env = [] { const char* v = std::getenv("STRATA_SKIP_HIT_WAIT"); return v == nullptr || std::atoi(v) != 0; }();
+        if (ok2 && device_hits_ && skip_hit_env && skip_hit_ == nullptr) {
+            ok2 = cudaMalloc((void**) &skip_hit_, 64) == cudaSuccess && cudaMemset(skip_hit_, 0, 64) == cudaSuccess;
+            if (ok2) std::fprintf(stderr, "strata verify: a step whose experts are all in VRAM does not wait for the CPU "
+                                          "(STRATA_SKIP_HIT_WAIT=0 turns it off)\n");
+        }
         if (ok2 && hits.slot_off != nullptr && hits.n_slots > 0) {
             ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) == cudaSuccess &&
                   cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
@@ -2743,6 +2750,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
             else {
                 const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
+                const uint32_t ring_p = (uint32_t) ((l - lb_) * G + grp + 1);
+                if (dev_hits && skip_hit_ok())   // perf-3090: the step's own ids slot, and the skip word
+                    doorbell_publish_res_skip(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N,
+                                              (int64_t) n * K, m_x_ + tb * N,
+                                              m_ids_ + (size_t) (ring_p - 1) * (size_t) ids_stride_ + tb * K, m_seq_,
+                                              skip_hit_ + grp, ring_p, cs);
+                else
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
             }
@@ -2878,7 +2892,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaEventRecord(ev_join_, sh_cs_);
             }
             const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
-            if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
+            const bool skip_hit = skip_hit_ok() && ring > 1 && !fuse_rows;
+            if (skip_hit) wait_flag_ge_or(m_flag_, ring, skip_hit_ + grp, cs);
+            else if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
             stamp(l, 23, grp);
             if (fuse_rows)
                 copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
@@ -4134,8 +4150,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
+        // perf-3090: the step published its ids in its own slot (the window was recorded with the skip word)
+        const size_t ids_slot = (!batch_rec_ && device_hits_active() && skip_hit_ok()) ? (size_t) k * (size_t) ids_stride_ : 0;
         if (pool != nullptr)
-            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
+            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + ids_slot + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         if (remote_opt_) remote_opt_->end();
         VDBG("layer %lld served\n", (long long) l);

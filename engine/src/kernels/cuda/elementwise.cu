@@ -537,14 +537,20 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
 
 __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                             const int32_t* __restrict__ d_res, int n_expert, int n, int k,
-                                            float* x_out, int32_t* ids_out, uint32_t* seq, int fence_after) {
+                                            float* x_out, int32_t* ids_out, uint32_t* seq, int fence_after,
+                                            uint32_t* skip = nullptr, uint32_t skip_value = 0) {
     int any_miss = 0;
     if ((int) threadIdx.x < k) {
         const int32_t id = ids[threadIdx.x];
         ids_out[threadIdx.x] = id;
         if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
     }
-    if (__syncthreads_or(any_miss)) {
+    const int any = __syncthreads_or(any_miss);
+    // perf-3090 (STRATA_SKIP_HIT_WAIT): every routed expert resident -> the CPU has no rows for this step, so the
+    // step's wait for the host flag may return at once (wait_flag_ge_or on this word).  Written on every step, so a
+    // value from an earlier window never matches; device memory, ordered before the wait by the stream.
+    if (skip != nullptr && threadIdx.x == 0) *skip = any ? 0u : skip_value;
+    if (any) {
         for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
         __threadfence_system();
     } else if ((int) threadIdx.x < k) {
@@ -595,6 +601,16 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
     doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
                                                                         x_out, ids_out, d_seq, doorbell_fence_after());
     check_launch("doorbell_publish_res");
+}
+
+void doorbell_publish_res_skip(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n,
+                               int64_t k, float* x_out, int32_t* ids_out, uint32_t* d_seq, uint32_t* skip,
+                               uint32_t skip_value, void* stream) {
+    if (k > 1024) { std::fprintf(stderr, "doorbell_publish_res_skip: k too large\n"); std::exit(1); }
+    doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
+                                                                        x_out, ids_out, d_seq, doorbell_fence_after(),
+                                                                        skip, skip_value);
+    check_launch("doorbell_publish_res_skip");
 }
 
 __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int64_t n) {

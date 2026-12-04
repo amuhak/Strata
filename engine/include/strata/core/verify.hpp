@@ -621,6 +621,13 @@ private:
     bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
+    // perf-3090 STRATA_SKIP_HIT_WAIT (default on; =0 off): with device hits, a step whose routed experts are all resident
+    // does not wait for the host's flag (skip_hit_[grp] == ring).  The host still serves every step (the pool counts the
+    // routing for the adaptive tier), so each step publishes its ids in its own slot (ids_stride_ ints apart) and the
+    // GPU running ahead cannot overwrite ids the host has not read.  Single GPU, serial windows only (skip_hit_ok()).
+    uint32_t* skip_hit_ = nullptr;
+    int64_t ids_stride_ = 0;              ///< the ints of one step's ids slot (max_t * k); slots: 2 per layer
+    bool skip_hit_ok() const { return skip_hit_ != nullptr && next_ == nullptr && !peer_autonomous_ && lb_ == 0; }
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)

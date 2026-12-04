@@ -136,6 +136,11 @@ void doorbell_publish_value(const float* x, const int32_t* ids, const float* wei
                             void* stream);
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream);
+/// perf-3090: doorbell_publish_res that also stores `skip_value` in device word `skip` when every routed expert is
+/// resident (0 otherwise), for a following wait_flag_ge_or(flag, skip_value, skip).
+void doorbell_publish_res_skip(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n,
+                               int64_t k, float* x_out, int32_t* ids_out, uint32_t* d_seq, uint32_t* skip,
+                               uint32_t skip_value, void* stream);
 /// SYCL: publishes launched or recorded while `on` store the payload with plain stores instead of uncached ones, for
 /// a caller that reads the payload only after the publishing kernel has ended (the stepped verify window).
 void doorbell_plain_payload(bool on);

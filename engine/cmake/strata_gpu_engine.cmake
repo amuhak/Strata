@@ -11,6 +11,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # the DFlash2 drafter (src/core/dflash2.cpp, src/kernels/cuda/dflash2.cu) exists in the CUDA and HIP builds; the Metal and SYCL builds compile without it
   target_compile_definitions(strata_core PUBLIC STRATA_HAVE_DFLASH2=1)
+  # src/kernels/cuda/mk_moe_fused.cu (fused MoE front / tail; a stub that reports itself unsupported in the HIP build): verify.cpp's STRATA_MK_FUSED path
+  target_compile_definitions(strata_core PUBLIC STRATA_HAVE_MK_FUSED=1)
   if(STRATA_ENABLE_CUDA AND STRATA_EXPERIMENTAL_SM60)
     # the runtime device check (src/core/device.cu) admits the cards this build was made for (#236)
     target_compile_definitions(strata_core PRIVATE STRATA_EXPERIMENTAL_SM60=1)
@@ -73,6 +75,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/native_gr_norm.cu
                           src/kernels/cuda/native_moe.cu
                           src/kernels/cuda/mk_moe_fused.cu
+                          src/kernels/cuda/mk_moe_experts.cu
                           src/kernels/cuda/native_gdn.cu
                           src/kernels/cuda/native_gr_postops.cu
                           src/kernels/cuda/native_router.cu

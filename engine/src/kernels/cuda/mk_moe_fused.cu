@@ -649,7 +649,7 @@ void mk_moe_tail(const float* hits, const float* weights, const float* shared, f
                  long long plan_cap, int n_tok, const uint32_t* m_flag, uint32_t ring, const uint32_t* skip, void* stream) {
 #if !defined(__HIPCC__)
     if (!mk_moe_tail_supported(n_tok) || hits == nullptr || weights == nullptr || shared == nullptr || output == nullptr || plan == nullptr || m_flag == nullptr ||
-        plan_cap < 1 || plan_cap > 32 || (((uintptr_t) hits | (uintptr_t) shared | (uintptr_t) output | (uintptr_t) m_ymiss) & 15u) != 0)
+        plan_cap < (long long) n_tok * kK || (((uintptr_t) hits | (uintptr_t) shared | (uintptr_t) output | (uintptr_t) m_ymiss) & 15u) != 0)
         throw std::invalid_argument("mk_moe_tail: unsupported geometry / token count / pointers");
     TailArgs a;
     a.hits = hits;

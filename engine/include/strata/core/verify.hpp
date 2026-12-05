@@ -628,6 +628,10 @@ private:
     uint32_t* skip_hit_ = nullptr;
     int64_t ids_stride_ = 0;              ///< the ints of one step's ids slot (max_t * k); slots: 2 per layer
     bool skip_hit_ok() const { return skip_hit_ != nullptr && next_ == nullptr && !peer_autonomous_ && lb_ == 0; }
+    // perf-3090 STRATA_MK_FUSED (default on; =0 off): the device-hits MoE block's front (router, top-k, plan, doorbell, q8_1) and tail (wait,
+    // CPU rows, hit add, combine) each in one launch (mk_moe_fused.hpp).  mk_ws_ is the front's counter workspace, one per verifier.
+    void* mk_ws_ = nullptr;
+    bool mk_fused_ = false;               ///< the workspace exists and the compiled geometry is the fused kernels' (see Verifier::init)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)

@@ -28,6 +28,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -144,6 +145,18 @@ public:
     /// accepted row) for T-1 drafts at cells p+a+1 ...  `drafts` gets T-1 tokens.
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, DraftResult* result = nullptr);
+
+    /// draft() in two halves (STRATA_ASYNC_STEP): begin stages and launches the round (and, with no probability rule, its steps) and
+    /// returns; end waits for the drafts and fills the same outputs draft() does.  The caller keeps `tokens`, `drafts` and `probs` alive
+    /// and calls nothing else on the drafter in between.  draft() is begin + end.
+    bool draft_begin(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
+                     float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, DraftResult* result = nullptr);
+    bool draft_end(std::string& err);
+    bool draft_pending() const { return pd_.active; }
+    /// STRATA_ASYNC_STEP=2, after draft_begin: queue (on the drafter's stream, behind the draft's graphs) a copy of draft 0's token into `dst`
+    /// (device alias of the verifier's mapped token slot) and record `ev` after it, so a window launched on another stream that waits on `ev`
+    /// reads the draft with no host round trip.  False when no draft is pending or it has no first draft (`max_steps` 0).
+    bool draft_forward_first(int32_t* dst, cudaEvent_t ev, std::string& err);
 
     /// --lookup-max-t: draft() for a window of up to kVerifyLongT rows (T may pass max_t()).  When the last accepted
     /// row is past max_t() rows, rows 0..a-1 are caught up as prefill() does and row a runs as a one-row round, so the
@@ -263,6 +276,19 @@ public:
     }
 
 private:
+    struct PendingDraft {
+        bool active = false, simple = false, cp = false, do_ple = false;
+        int T = 0, a = 0, max_steps = 0;
+        float min_p = 0.0f;
+        const int32_t* tokens = nullptr;
+        int32_t* drafts = nullptr;
+        float* probs = nullptr;
+        int* n_drafts = nullptr;
+        DraftResult* result = nullptr;
+        int32_t ple_prev[2] = {0, 0};
+        std::chrono::steady_clock::time_point t0{};
+    };
+    PendingDraft pd_;
     bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
     /// False (with `err`) while the experts are lent to a prompt: the prompt path's ring is pointed at their bytes
     /// (STRATA_MTP_ROOM_MIN), so a decode pass would read the prompt's staged blobs as experts.  Every decode entry

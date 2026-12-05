@@ -21949,6 +21949,10 @@ int main(int argc, char** argv) {
             const Clock::time_point d0 = Clock::now();
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
+            // STRATA_ASYNC_STEP (=0: the old order).  1: the MTP draft is launched before the window's tokens are written out and booked.
+            // 2 (default): and the next window's graph is launched before the draft has finished, waiting on the GPU for the draft's token
+            static const int async_level = [] { const char* e = std::getenv("STRATA_ASYNC_STEP"); return e == nullptr || e[0] == '\0' ? 2 : std::atoi(e); }();
+            const bool async_step_on = async_level >= 1;
             struct DecSnap {
                 double wait, pool, host, plan, actq, jobs, run;
                 int64_t misses, entries, hits, pcie;
@@ -22834,6 +22838,27 @@ int main(int argc, char** argv) {
             auto draft_df2 = [&](int) -> bool { return false; };
 #endif
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
+            // STRATA_ASYNC_STEP=2: a window launched (graph queued behind the draft) before the host has the draft; the loop's next ver.run serves it
+            struct EarlyWin { bool live = false; int T = 0; int64_t p = 0; int32_t win[2] = {0, 0}; int64_t launched = 0, dropped = 0, async_drafts = 0, why[24] = {}; } early;
+            static cudaEvent_t early_ev = nullptr;
+            static const int ram_adapt_env = [] { const char* e = std::getenv("STRATA_RAM_ADAPT"); return e != nullptr ? std::max(0, std::atoi(e)) : 0; }();
+            // a window launched early that will not be used as launched (the request ends, a STOP arrived, or the loop's own choice differs):
+            // it is served to its end and dropped whole - not committed, not printed - as serve_skip_stopped_window drops a stopped one
+            const auto drain_early = [&]() -> bool {
+                if (!early.live) return true;
+                early.live = false;
+                ++early.dropped;
+                drive.d.layers = 0;
+                drive.d.experts = 0;
+                drive.d.failed = false;
+                int32_t dropped[2] = {0, 0};
+                if (!ver.run(early.T, early.win, early.p, win_pool_fn, win_pool_user, dropped, err) || drive.d.failed) {
+                    exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
+                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                    return false;
+                }
+                return true;
+            };
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
@@ -23159,6 +23184,8 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
+                if (early.live && !(T == early.T && p == early.p && window[0] == early.win[0] && window[1] == early.win[1]) && !drain_early()) return 1;
+                early.live = false;
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
@@ -23256,6 +23283,31 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+                // STRATA_ASYNC_STEP: the MTP draft's inputs are known now (the window's outputs, the accepted row), so its graph is
+                // launched here, before the window's tokens are written out and booked: that host work then runs while the drafter does
+                // (it used to sit between the commit and the draft's launch, with the GPU idle behind the commit graph).  The same draft
+                // call with the same arguments, ended where it used to run; a window that ends the request drafts nothing, as before.
+                bool draft_async = false;
+                if (async_step_on && draft_on && use_mtp && !use_df2 && !req_df2 && !merged && !gated_proposal && !mtp.coupled() &&
+                    !mtp.prob() && !adapt_thr.joinable() && a < mtp.max_t()) {
+                    bool h_on = hold_on, e_hit = false;   // the emission loop below, dry: EOS or the cap ends the request, then nothing drafts
+                    int64_t pn = produced_n;
+                    const auto cap_h = [&]() -> int64_t { return h_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
+                    for (int i = 0; i <= a && pn < cap_h() && !e_hit; ++i) {
+                        if (h_on && (int64_t) outv[(size_t) i] == req_hold_id) h_on = false;
+                        ++pn;
+                        e_hit = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                    }
+                    if (!e_hit && pn < cap_h()) {
+                        if (!mtp.draft_begin(std::min(T, mtp.max_t()), outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                             (float) req_spec_min_p, nullptr, nullptr)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        draft_async = true;
+                        ++early.async_drafts;
+                    }
+                }
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -23310,8 +23362,49 @@ int main(int argc, char** argv) {
                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
 #endif
+                // STRATA_ASYNC_STEP=2: the next window is [x, draft 0] of S_mtp = 2 rows whatever the draft says when nothing in the loop's next
+                // pass looks at it: no cost rule, no spec-min-p, no lookup or chain (the suffix index finds no match for it to be tested
+                // against), no penalty history, no log-probabilities, and nothing the pass does before its launch (the adaptive tier's swaps and
+                // refills, the elastic K/V) has work to do.  Its graph is launched now, its stream waiting for the draft's graph and the copy of
+                // draft 0 into its token slot (both on the drafter's stream), so the GPU starts it when the draft ends, not after the host
+                // has read the draft and launched it.  The pass then serves it with the usual ver.run.
+                int early_why = 0;   // why not (counted for STRATA_DECODE_TIMING's line): the first condition that fails
+                if (async_level >= 2) {
+                    early_why = !draft_async ? 1 : (eos || produced_n >= cap_now()) ? 2 : stop_req.load() ? 3 : S_mtp != 2 ? 4 : spec_cost ? 5 :
+                                req_spec_min_p > 0.0 ? 6 : o.lookup_chain != 0 ? 7 : dc_learning ? 8 : fol != nullptr ? 9 : req_logprobs >= 0 ? 10 :
+                                hist_n != 0 ? 11 : gated_proposal ? 12 : !pending.empty() ? 13 : peer.valid() ? 14 : ajob ? 15 :
+                                ram_adapt_env != 0 ? 16 : mtp.device() != ver.device() ? 17 : p + a + 1 + 2 > o.max_context ? 18 :
+                                (kvg.on && p + a + 1 + 2 + 64 > kvg.cells) ? 19 : !ver.can_prelaunch_gated(2, p + a + 1) ? 20 : 0;
+                    if (early_why == 0 && o.suffix_draft > 0) {   // as the pass's own test: a proposal means the choice depends on draft 0
+                        std::vector<int32_t> probe((size_t) std::max(1, S_look));
+                        if (sfx.propose(S_look - 1, probe.data()) != 0) early_why = 21;
+                    }
+                    ++early.why[early_why];
+                }
+                if (early_why == 0 && async_level >= 2) {
+                    {
+                        const strata::core::OnDevice on_dev(ver.device());
+                        if (early_ev == nullptr && cudaEventCreateWithFlags(&early_ev, cudaEventDisableTiming) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            early_ev = nullptr;
+                        }
+                        std::string fe;
+                        if (early_ev != nullptr && mtp.draft_forward_first(ver.token_slot(1), early_ev, fe)) {
+                            early.win[0] = outv[(size_t) a];
+                            early.win[1] = 0;   // the device writes it
+                            if (!ver.prelaunch_gated(2, early.win, p + a + 1, 1, early_ev, err)) {
+                                std::printf("ERR %s\n", err.c_str());
+                                return 1;
+                            }
+                            early.live = true;
+                            ++early.launched;
+                            early.T = 2;
+                            early.p = p + a + 1;
+                        }
+                    }
+                }
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
-                const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
+                const bool drafted = draft_async ? mtp.draft_end(err) : !draft_on || eos || produced_n >= cap_now() ||
                                      (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
                                                                                nullptr, gated_proposal ? &generation : nullptr));
                 {
@@ -23358,6 +23451,7 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+                if (early.live) early.win[1] = drafts[0];   // what the device copied into the launched window's slot
                 if (gated_proposal && !eos && !initial_round)
                     source_policy.observe_committed(from_sfx, from_sfx ? T : std::min<int>(S_mtp, (int) std::min<int64_t>(S, o.max_context - p)),
                                                     a, sfx_match);
@@ -23388,9 +23482,22 @@ int main(int argc, char** argv) {
                     policy.observe_chain(T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 if (eos) { finish = "stop"; break; }
-                if (stop_req.load()) { finish = "cancel"; break; }
+                if (stop_req.load()) {
+                    if (!drain_early()) return 1;
+                    finish = "cancel";
+                    break;
+                }
                 x = outv[(size_t) a];
                 p += a + 1;
+            }
+            if (!drain_early()) return 1;   // (nothing ends a request with a window launched early; this is the net)
+            if (dec_timing && async_level > 0)
+                std::fprintf(stderr, "strata async step: %lld drafts launched before the output, %lld windows launched before their draft finished, %lld of them dropped\n",
+                             (long long) early.async_drafts, (long long) early.launched, (long long) early.dropped);
+            if (dec_timing && async_level > 1) {
+                std::fprintf(stderr, "strata async step: early launch refused by condition (0 = launched):");
+                for (int w = 0; w < 24; ++w) if (early.why[w] != 0) std::fprintf(stderr, " %d:%lld", w, (long long) early.why[w]);
+                std::fprintf(stderr, "\n");
             }
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)

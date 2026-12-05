@@ -7409,6 +7409,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/down");
 }
 
+void* native_expert_hq(const NativeExpertLayout& L, void* scratch, int64_t cap_entries) {
+    const size_t fa = ((size_t) cap_entries * (size_t) L.n_ff * sizeof(float) + 255) & ~(size_t) 255;
+    return (uint8_t*) scratch + 3 * fa;   // native_expert_grouped's hq
+}
+
 void* native_expert_grouped_gu(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                                const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                                int64_t cap_entries, const void* x_q8_1, void* scratch, void* stream) {
@@ -7421,8 +7426,7 @@ void* native_expert_grouped_gu(const NativeExpertLayout& L, const unsigned long 
         throw;
     }
     g_exp_phase = saved;
-    const size_t fa = ((size_t) cap_entries * (size_t) L.n_ff * sizeof(float) + 255) & ~(size_t) 255;
-    return (uint8_t*) scratch + 3 * fa;   // native_expert_grouped's hq
+    return native_expert_hq(L, scratch, cap_entries);
 }
 
 }  // namespace strata::kernels

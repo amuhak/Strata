@@ -353,6 +353,17 @@ inline bool mk_dn_env() {
     static const bool on = [] { const char* e = std::getenv("STRATA_MK_DN"); return e == nullptr || e[0] != '0'; }();
     return on;
 }
+// perf-3090 STRATA_MK_GU (default on; =0 off): the fused path's routed gate/up (+ SwiGLU + q8_1) is mk_gu2_kernel (row-pipelined through shared memory, the
+// next group's down rows requested into L2 at its tail), bitwise native_gu_fused_kernel<23>; 2-token windows, IQ4_XS gate/up of the 2048 x 512 geometry.
+// STRATA_MK_FRONT2 (default on; =0 off): mk_moe_front's low-latency protocol (flagged logits, no counters; bitwise the first version).
+inline bool mk_gu_env() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_MK_GU"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+inline bool mk_front2_env() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_MK_FRONT2"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
 
@@ -2745,7 +2756,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                               hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, m_x_ + tb * N,
                                               m_ids_ + (size_t) (ring_p - 1) * (size_t) ids_stride_ + tb * K, m_seq_, skip_hit_ + grp, ring_p,
-                                              nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+                                              nat_xq_ + (size_t) tb * (N / 32) * 36, cs, mk_front2_env());
             } catch (const std::exception& e) { err = "verify fused front: " + std::string(e.what()); return false; }
         } else
 #endif
@@ -2963,8 +2974,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 !strata::kernels::mk_moe_down_supported(n, capx, cap, L.down_off, L.d_row))
                 return 0;
             try {
-                void* hq = native_expert_grouped_gu(L, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap, nat_xq_ + (size_t) tb * (N / 32) * 36,
-                                                    hit_scratch_, cs);
+                void* hq = nullptr;
+                if (mk_gu_env() && strata::kernels::mk_moe_gu_supported(n, capx, cap, L.gu_row, L.up_off)) {   // STRATA_MK_GU: mk_gu2_kernel writes the h image
+                    hq = native_expert_hq(L, hit_scratch_, cap);
+                    strata::kernels::mk_moe_gu(nat_xq_ + (size_t) tb * (N / 32) * 36, n, pl, capx, cap, hq, L.gu_row, L.up_off, cs);
+                } else {
+                    hq = native_expert_grouped_gu(L, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap, nat_xq_ + (size_t) tb * (N / 32) * 36,
+                                                  hit_scratch_, cs);
+                }
                 strata::kernels::mk_moe_down(hq, n, pl, capx, cap, dst_buf, L.down_off, L.d_row, cs);
             } catch (const std::exception& e) { err = "verify mk down: " + std::string(e.what()); return -1; }
             return 1;

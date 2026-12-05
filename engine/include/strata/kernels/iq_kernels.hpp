@@ -86,6 +86,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
+/// The h image (block_q8_1 rows, [entry][n_ff / 32]) native_expert_grouped_gu returns, inside the scratch native_expert_scratch_bytes sizes.
+void* native_expert_hq(const NativeExpertLayout& L, void* scratch, int64_t cap_entries);
 /// native_expert_grouped's gate/up + SwiGLU + q8_1 launches only (`out` is not written); returns the h image, block_q8_1 rows
 /// [entry][n_ff / 32] inside `scratch`, for a down kernel that reads it (mk_moe_down).
 void* native_expert_grouped_gu(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,

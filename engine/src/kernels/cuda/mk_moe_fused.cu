@@ -61,6 +61,19 @@ __device__ __forceinline__ float warp_sum_ftz(float v) {
 
 __device__ __forceinline__ uint32_t ld_vol_u32(const uint32_t* p) { return *(const volatile uint32_t*) p; }
 
+// STRATA_MK_FRONT2 (default on; the kernels' template flag LL): the logits reach the helpers without a fence / atomic / counter between them.
+// A logit travels as one 64-bit word {launch flag, float bits}: a single-copy-atomic store, so the reader that sees the flag has the value, with no
+// fence, atomic or counter between the writer and the reader (the flag is the launch number + 1; the last helper bumps cnt[2] when it is done).
+__device__ __forceinline__ void st_pk(unsigned long long* p, float v, uint32_t flag) {
+    const unsigned long long x = ((unsigned long long) flag << 32) | __float_as_uint(v);
+    asm volatile("st.relaxed.gpu.global.b64 [%0], %1;" ::"l"(p), "l"(x) : "memory");
+}
+__device__ __forceinline__ unsigned long long ld_pk(const unsigned long long* p) {
+    unsigned long long x;
+    asm volatile("ld.relaxed.gpu.global.b64 %0, [%1];" : "=l"(x) : "l"(p) : "memory");
+    return x;
+}
+
 __device__ __forceinline__ uint32_t warp_max_u32(uint32_t v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return __reduce_max_sync(kFull, v);
@@ -89,10 +102,10 @@ struct FrontArgs {
     const float* x;
     const uint16_t* w;
     unsigned char* xq;
-    float* logits;      // workspace: [4][NE]
+    void* logits;       // workspace: [4][NE]: LL: 64-bit packets {flag, logit}; else floats
     double* ex;         // workspace: [4][NE]
     double* part;       // workspace: [4][kHelpers] partial sums of the helpers' exponentials
-    uint32_t* cnt;      // workspace: [0] logits blocks done, [1] helpers done
+    uint32_t* cnt;      // workspace: [0] logits blocks done (not LL), [1] helpers done, [2] launch number (the logits flag, LL)
     int32_t* ids;
     float* wts;
     const int32_t* res;
@@ -155,7 +168,7 @@ __device__ __forceinline__ void select_original(const float (&pv)[NE / 32], int 
     }
 }
 
-template <int NT, int N, int NE, int K, int ROWS>
+template <int NT, int N, int NE, int K, int ROWS, bool LL>
 __global__ void __launch_bounds__(256) mk_front_kernel(const FrontArgs a) {
     static_assert(NE == 256, "one expert per thread of a 256-thread block");
     static_assert(N % 512 == 0, "the router row is read in whole passes of 256 bf16 pairs");
@@ -182,6 +195,8 @@ __global__ void __launch_bounds__(256) mk_front_kernel(const FrontArgs a) {
 
     static_assert(NE % ROWS == 0 && NE / ROWS >= kHelpers + 1, "");
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, b = blockIdx.x;
+    uint32_t flag = 0u;
+    if constexpr (LL) flag = ld_vol_u32(a.cnt + 2) + 1u;   // this launch's logits flag (read before this block publishes anything)
 
     // ======== phase A: ROWS logits of every token per block (bf16_f32_mmvf_multi_kernel<256, NT>: thread t takes pairs t, t + 256, ..., two ordered
     // FMAs per pair, warp tree, then the 8 warp sums through the same tree with zeros in lanes 8..31)
@@ -229,19 +244,29 @@ __global__ void __launch_bounds__(256) mk_front_kernel(const FrontArgs a) {
         for (int r = 0; r < ROWS; ++r)
 #pragma unroll
             for (int k = 0; k < NT; ++k) acc[r][k] = warp_sum_ftz(lane < 8 ? s_part[r][k][lane] : 0.0f);
-        if (lane == 0) {
+        if constexpr (LL) {
+            float mine = 0.0f;   // every lane of the warp holds the same sums: lane r * NT + k publishes logit (row r, token k)
 #pragma unroll
             for (int r = 0; r < ROWS; ++r)
 #pragma unroll
-                for (int k = 0; k < NT; ++k) __stcg(a.logits + k * NE + b * ROWS + r, acc[r][k]);
+                for (int k = 0; k < NT; ++k)
+                    if (lane == r * NT + k) mine = acc[r][k];
+            if (lane < ROWS * NT) st_pk(static_cast<unsigned long long*>(a.logits) + (lane % NT) * NE + b * ROWS + lane / NT, mine, flag);
+        } else if (lane == 0) {
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) __stcg(static_cast<float*>(a.logits) + k * NE + b * ROWS + r, acc[r][k]);
             __threadfence();
             s_ticket = atomicAdd(a.cnt, 1u);
         }
     }
-    __syncthreads();
-    const uint32_t ticket = s_ticket;
+    if constexpr (!LL) __syncthreads();
+    // LL: the roles are the block indices (the hardware starts the last blocks last, so every block a helper waits for is already running);
+    // else: the last M arrivals by ticket
+    const uint32_t ticket = LL ? (uint32_t) b : s_ticket;
     if (ticket < (uint32_t) (NB - M)) {
-        // the early arrivals quantize x (quantize_q8_1_kernel: a warp is one block of 32 consecutive values): block ticket + i * (NB - M) by warp i
+        // the first blocks quantize x (quantize_q8_1_kernel: a warp is one block of 32 consecutive values): block ticket + i * (NB - M) by warp i
         constexpr int NQ = NT * (N / 32), E = NB - M;
         const int qb = (int) ticket + warp * E;
         if (qb < NQ) {
@@ -264,16 +289,30 @@ __global__ void __launch_bounds__(256) mk_front_kernel(const FrontArgs a) {
     // ======== helpers (the last M logits blocks): exponentials spread over M blocks, then the last of them does the rest
     const int h = (int) ticket - (NB - M);
     const int32_t res_s = a.res[tid];   // the plan's lookups (expert -> slot -> blob pointer): issued now, consumed after the exponentials
-    if (tid == 0) {
-        while (ld_vol_u32(a.cnt) < (uint32_t) NB) {}
-        __threadfence();
+    if constexpr (!LL) {
+        if (tid == 0) {
+            while (ld_vol_u32(a.cnt) < (uint32_t) NB) {}
+            __threadfence();
+        }
+        __syncthreads();
     }
-    __syncthreads();
     {
         float lv[NT];
+        unsigned long long xs[NT];
+        if constexpr (LL) {
+            bool ok;
+            do {   // thread t waits for expert t's logit of every token (published by block t / ROWS)
+                ok = true;
+#pragma unroll
+                for (int k = 0; k < NT; ++k) xs[k] = ld_pk(static_cast<const unsigned long long*>(a.logits) + k * NE + tid);
+#pragma unroll
+                for (int k = 0; k < NT; ++k) ok = ok && (uint32_t) (xs[k] >> 32) == flag;
+            } while (!ok);
+        }
 #pragma unroll
         for (int k = 0; k < NT; ++k) {
-            lv[k] = __ldcg(a.logits + k * NE + tid);
+            if constexpr (LL) lv[k] = __uint_as_float((uint32_t) xs[k]);
+            else lv[k] = __ldcg(static_cast<const float*>(a.logits) + k * NE + tid);
             s_l[k][tid] = lv[k];
             float v = fmaxf(-INFINITY, lv[k]);
 #pragma unroll
@@ -313,7 +352,11 @@ __global__ void __launch_bounds__(256) mk_front_kernel(const FrontArgs a) {
     // ======== last helper: top-k (router_top10_fast_kernel's arithmetic), plan, doorbell
     if (tid == 224) s_seq = *(volatile uint32_t*) a.seq;   // the host-memory read of the ring, started now by an idle warp, used at the end
     if (tid == 0) {
-        a.cnt[0] = 0u;                           // every other block is past its last use of both counters
+        if constexpr (LL) {
+            a.cnt[2] = flag;                     // every other block has read the flag (its logits reached us)
+        } else {
+            a.cnt[0] = 0u;                       // every other block is past its last use of both counters
+        }
         a.cnt[1] = 0u;
     }
     if (warp < NT) {
@@ -388,12 +431,13 @@ __global__ void __launch_bounds__(256) mk_front_kernel(const FrontArgs a) {
 #pragma unroll
             for (int i = 0; i < K; ++i)
                 if (lane == i) { mw = wsel[i]; mi = isel[i]; }
-            if (lane < K) a.ids_out[k * K + lane] = mi;   // doorbell_publish_res_kernel's ids copy, started before the renormalisation
+            if constexpr (!LL)
+                if (lane < K) a.ids_out[k * K + lane] = mi;   // doorbell_publish_res_kernel's ids copy, started before the renormalisation
             if (lane < K) {
                 a.ids[k * K + lane] = mi;
                 a.wts[k * K + lane] = (float) ((double) mw / sc);
                 s_ids[k * K + lane] = mi;
-                __threadfence_system();   // the doorbell's ids_out stores (above) are acknowledged by now, the renormalisation hid their latency
+                if constexpr (!LL) __threadfence_system();   // the doorbell's ids_out stores (above) are acknowledged by now, the renormalisation hid their latency
             }
         } else {   // router_top10_fast_kernel's tail: unwritten ranks keep what the buffers held and are renormalised too
             if (lane < nsel) { a.ids[k * K + lane] = my_id; a.wts[k * K + lane] = my_w; }
@@ -408,12 +452,20 @@ __global__ void __launch_bounds__(256) mk_front_kernel(const FrontArgs a) {
             if (lane < K) {
                 const int32_t id = *(volatile const int32_t*) (a.ids + k * K + lane);
                 s_ids[k * K + lane] = id;
-                a.ids_out[k * K + lane] = id;
-                __threadfence_system();
+                if constexpr (!LL) {
+                    a.ids_out[k * K + lane] = id;
+                    __threadfence_system();
+                }
             }
         }
     }
     __syncthreads();
+    if constexpr (LL) {
+        if (warp == 7) {   // doorbell_publish_res_kernel's ids copy to the host ring slot, by a warp that has nothing else to do: the fence's round trip
+            if (lane < NT * K) a.ids_out[lane] = s_ids[lane];   // over PCIe (a fixed ~1.5 us) runs beside the plan below; the seq bump waits at the last barrier
+            __threadfence_system();
+        }
+    }
 
     // plan (resident_hits_plan_kernel, one warp: the entries are t * K + rank < 32) and the doorbell (doorbell_publish_res_kernel)
     if (warp == 0) {
@@ -554,7 +606,7 @@ __global__ void __launch_bounds__(BS) mk_tail_kernel(const TailArgs a) {
     reinterpret_cast<float4*>(a.out)[(size_t) tk * N4 + c4] = sum;
 }
 
-constexpr size_t kWsCnt = 64, kWsLogits = 4 * (size_t) kNE * 4, kWsEx = 4 * (size_t) kNE * 8, kWsPart = 4 * (size_t) kHelpers * 8;
+constexpr size_t kWsCnt = 64, kWsLogits = 4 * (size_t) kNE * 8, kWsEx = 4 * (size_t) kNE * 8, kWsPart = 4 * (size_t) kHelpers * 8;
 
 void check_launch(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -587,7 +639,7 @@ bool mk_moe_front_supported(int n_tok) {
 
 void mk_moe_front(const float* x, const uint16_t* w_router, int n_tok, void* ws, int32_t* ids, float* weights, const int32_t* res_layer,
                   const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan, long long plan_cap, float* m_x,
-                  int32_t* m_ids, uint32_t* m_seq, uint32_t* skip, uint32_t ring, void* xq, void* stream) {
+                  int32_t* m_ids, uint32_t* m_seq, uint32_t* skip, uint32_t ring, void* xq, void* stream, bool low_latency) {
 #if !defined(__HIPCC__)
     if (!mk_moe_front_supported(n_tok) || x == nullptr || w_router == nullptr || ws == nullptr || res_layer == nullptr || plan_cap < (long long) n_tok * kK ||
         ((uintptr_t) x & 15u) != 0 || ((uintptr_t) w_router & 3u) != 0)
@@ -598,7 +650,7 @@ void mk_moe_front(const float* x, const uint16_t* w_router, int n_tok, void* ws,
     a.xq = static_cast<unsigned char*>(xq);
     unsigned char* wsb = static_cast<unsigned char*>(ws);
     a.cnt = reinterpret_cast<uint32_t*>(wsb);
-    a.logits = reinterpret_cast<float*>(wsb + kWsCnt);
+    a.logits = wsb + kWsCnt;
     a.ex = reinterpret_cast<double*>(wsb + kWsCnt + kWsLogits);
     a.part = reinterpret_cast<double*>(wsb + kWsCnt + kWsLogits + kWsEx);
     a.ids = ids;
@@ -617,21 +669,26 @@ void mk_moe_front(const float* x, const uint16_t* w_router, int n_tok, void* ws,
     a.fence_after = doorbell_fence();
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     if constexpr (kGeomOk) {
-        switch (n_tok) {
-            case 1: mk_front_kernel<1, kN, kNE, kK, kRows><<<kNE / kRows, 256, 0, st>>>(a); break;
-            case 2: mk_front_kernel<2, kN, kNE, kK, kRows><<<kNE / kRows, 256, 0, st>>>(a); break;
-            case 3:
-                if constexpr (kMaxT >= 3) mk_front_kernel<3, kN, kNE, kK, kRows><<<kNE / kRows, 256, 0, st>>>(a);
-                break;
-            default:
-                if constexpr (kMaxT >= 4) mk_front_kernel<4, kN, kNE, kK, kRows><<<kNE / kRows, 256, 0, st>>>(a);
-                break;
-        }
+        const auto launch = [&](auto ll) {
+            constexpr bool LL = decltype(ll)::value;
+            switch (n_tok) {
+                case 1: mk_front_kernel<1, kN, kNE, kK, kRows, LL><<<kNE / kRows, 256, 0, st>>>(a); break;
+                case 2: mk_front_kernel<2, kN, kNE, kK, kRows, LL><<<kNE / kRows, 256, 0, st>>>(a); break;
+                case 3:
+                    if constexpr (kMaxT >= 3) mk_front_kernel<3, kN, kNE, kK, kRows, LL><<<kNE / kRows, 256, 0, st>>>(a);
+                    break;
+                default:
+                    if constexpr (kMaxT >= 4) mk_front_kernel<4, kN, kNE, kK, kRows, LL><<<kNE / kRows, 256, 0, st>>>(a);
+                    break;
+            }
+        };
+        if (low_latency) launch(std::true_type{});
+        else launch(std::false_type{});
         check_launch("mk_moe_front");
     }
 #else
     (void) x; (void) w_router; (void) n_tok; (void) ws; (void) ids; (void) weights; (void) res_layer; (void) cache_base; (void) slot_off; (void) blob;
-    (void) plan; (void) plan_cap; (void) m_x; (void) m_ids; (void) m_seq; (void) skip; (void) ring; (void) xq; (void) stream;
+    (void) plan; (void) plan_cap; (void) m_x; (void) m_ids; (void) m_seq; (void) skip; (void) ring; (void) xq; (void) stream; (void) low_latency;
     throw std::invalid_argument("mk_moe_front: CUDA only");
 #endif
 }

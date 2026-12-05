@@ -72,6 +72,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/native_bf16.cu
                           src/kernels/cuda/native_gr_norm.cu
                           src/kernels/cuda/native_moe.cu
+                          src/kernels/cuda/mk_moe_fused.cu
                           src/kernels/cuda/native_gdn.cu
                           src/kernels/cuda/native_gr_postops.cu
                           src/kernels/cuda/native_router.cu
@@ -557,6 +558,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # C++ runtime sit beside the exe (tools/hip/package_windows.py) and stay normal imports.
     target_link_libraries(strata PRIVATE delayimp)
     target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
+  endif()
+
+  # standalone benchmark of the MoE half of one decode layer on the engine's real kernels (baseline for fusion experiments); not behind
+  # STRATA_BUILD_TESTS, built only by name: cmake --build <dir> --target mk_moe_bench
+  if(STRATA_ENABLE_CUDA)
+    add_executable(mk_moe_bench EXCLUDE_FROM_ALL tests/cuda/mk_moe_bench.cu)
+    target_include_directories(mk_moe_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(mk_moe_bench PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
   endif()
 
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked

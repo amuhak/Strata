@@ -19,4 +19,9 @@ size_t mk_moe_experts_hq_bytes(long long plan_cap);
 void mk_moe_experts(const void* x_q8_1, int n_tok, const int32_t* plan, long long plan_cap, void* hq, float* out, size_t gu_row, size_t up_off,
                     size_t down_off, size_t d_row, void* stream);
 
+/// The down launch alone (mk_dn_kernel), for an h image made by native_expert_grouped_gu (the same [entry][n_ff / 32] block_q8_1 rows).
+/// `plan_cap` as for mk_moe_experts; the bytes of `out` are native_down_lds_kernel<12>'s.
+bool mk_moe_down_supported(int n_tok, long long plan_cap, size_t down_off, size_t d_row);
+void mk_moe_down(const void* hq, int n_tok, const int32_t* plan, long long plan_cap, float* out, size_t down_off, size_t d_row, void* stream);
+
 }  // namespace strata::kernels

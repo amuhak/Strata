@@ -374,6 +374,42 @@ size_t mk_moe_experts_hq_bytes(long long plan_cap) {
 #endif
 }
 
+bool mk_moe_down_supported(int n_tok, long long plan_cap, size_t down_off, size_t d_row) {
+#if !defined(__HIPCC__)
+    return mk_moe_experts_supported(n_tok) && plan_cap >= 1 && plan_cap <= kMaxG && d_row == (size_t) kFF / 256 * sizeof(BlockQ4K) &&
+           down_off == 2 * (size_t) kFF * ((size_t) kN / 256 * sizeof(BlockIQ4XS));
+#else
+    (void) n_tok; (void) plan_cap; (void) down_off; (void) d_row;
+    return false;
+#endif
+}
+
+void mk_moe_down(const void* hq, int n_tok, const int32_t* plan, long long plan_cap, float* out, size_t down_off, size_t d_row, void* stream) {
+#if !defined(__HIPCC__)
+    if (!mk_moe_down_supported(n_tok, plan_cap, down_off, d_row) || hq == nullptr || plan == nullptr || out == nullptr ||
+        (((uintptr_t) hq | (uintptr_t) out) & 15u) != 0)
+        throw std::invalid_argument("mk_moe_down: unsupported geometry / token count / pointers");
+    ExpArgs a;
+    a.xq = nullptr;
+    a.plan = plan;
+    a.capx = plan_cap;
+    a.hq = const_cast<Q81*>(static_cast<const Q81*>(hq));
+    a.out = out;
+    a.gu_row = 0;
+    a.up_off = 0;
+    a.down_off = down_off;
+    a.d_row = d_row;
+    a.n_tok = n_tok;
+    if constexpr (kGeomOk) {
+        mk_dn_kernel<<<dim3(kDnCh, (unsigned) plan_cap), kDnBS, 0, static_cast<cudaStream_t>(stream)>>>(a);
+        check_launch("mk_moe_down");
+    }
+#else
+    (void) hq; (void) n_tok; (void) plan; (void) plan_cap; (void) out; (void) down_off; (void) d_row; (void) stream;
+    throw std::invalid_argument("mk_moe_down: CUDA only");
+#endif
+}
+
 void mk_moe_experts(const void* x_q8_1, int n_tok, const int32_t* plan, long long plan_cap, void* hq, float* out, size_t gu_row, size_t up_off,
                     size_t down_off, size_t d_row, void* stream) {
 #if !defined(__HIPCC__)

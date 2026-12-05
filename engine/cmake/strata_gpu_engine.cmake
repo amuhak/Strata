@@ -76,6 +76,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/native_moe.cu
                           src/kernels/cuda/mk_moe_fused.cu
                           src/kernels/cuda/mk_moe_experts.cu
+                          src/kernels/cuda/fused_gr_one.cu
                           src/kernels/cuda/native_gdn.cu
                           src/kernels/cuda/native_gr_postops.cu
                           src/kernels/cuda/native_router.cu

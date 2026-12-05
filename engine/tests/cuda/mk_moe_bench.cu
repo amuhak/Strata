@@ -21,7 +21,7 @@
 //   --save <file>       write the reference outputs (per layer: ids[2][8], weights[2][8], bo[2][2048])
 //   --check <file>      compare this run's outputs with a saved file
 //   --variant <name>    ref (default), front (fused steps 1-4+6), tail (fused 8-10+12), fused1 (both), fused2 (fused1 + mk_moe_experts: the expert stage as
-//                       two rebuilt kernels), fused1e / fused2e (shared expert forked at the layer start instead of after the doorbell); add more in kVariants
+//                       two rebuilt kernels), fused1e / fused2e (shared expert forked at the layer start instead of after the doorbell), fused3e (fused1e + mk_dn_kernel for the down); add more in kVariants
 //   --skip <mask>       leave step i out of the timed graphs (bit i, i = step index: 16 = shared expert), timing experiments only
 //   --no-timing         outputs only (save / check)
 //   --stress <n>        n random corner-case trials: the fused front vs the engine's separate kernels, byte for byte
@@ -189,7 +189,7 @@ using LayerFn = void (*)(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const 
 
 // FUSE_F: steps 1-4 and 6 in ONE launch (mk_moe_front); FUSE_T: steps 8-10 and 12 in ONE launch (mk_moe_tail).  Fused steps report 0 us after the
 // first of their step marks (the fused kernel's time lands on S_PROJ / S_WAIT); the skip bits of the other fused steps are ignored.
-template <bool FUSE_F, bool FUSE_T, bool FUSE_E = false, bool EARLY_SH = false>
+template <bool FUSE_F, bool FUSE_T, bool FUSE_E = false, bool EARLY_SH = false, bool DN_ONLY = false>
 void layer_impl(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr) {
     const LayerW& w = c.lw[(size_t) l];
     const float* x = c.x + (size_t) l * T * N;
@@ -249,6 +249,10 @@ void layer_impl(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr
     pr.done(S_QUANT, cs);
     // 7: the grouped experts (VRAM hits)
     if (sk(S_EXPERTS)) {}
+    else if (DN_ONLY) {   // native gate/up + SwiGLU + q8_1, then mk_dn_kernel
+        void* hq = k::native_expert_grouped_gu(c.lay, pv.ptr, pv.start, pv.counts, pv.dst, pv.tok, cap, cap, c.nat_xq, c.hit_scratch, cs);
+        k::mk_moe_down(hq, T, c.plan, c.plan_cap, c.hit_out, c.lay.down_off, c.lay.d_row, cs);
+    }
     else if (FUSE_E) k::mk_moe_experts(c.nat_xq, T, c.plan, c.plan_cap, c.exp_hq, c.hit_out, c.lay.gu_row, c.lay.up_off, c.lay.down_off, c.lay.d_row, cs);
     else k::native_expert_grouped(c.lay, pv.ptr, pv.start, pv.counts, pv.dst, pv.tok, cap, cap, c.nat_xq, c.hit_scratch, c.hit_out, cs, 0);
     pr.done(S_EXPERTS, cs);
@@ -283,6 +287,7 @@ void layer_fused1(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& 
 void layer_fused2(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr) { layer_impl<true, true, true>(c, l, cs, sh, pr); }
 void layer_fused2e(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr) { layer_impl<true, true, true, true>(c, l, cs, sh, pr); }
 void layer_fused1e(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr) { layer_impl<true, true, false, true>(c, l, cs, sh, pr); }
+void layer_fused3e(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr) { layer_impl<true, true, false, true, true>(c, l, cs, sh, pr); }
 
 
 struct Variant {
@@ -297,6 +302,7 @@ const Variant kVariants[] = {
     {"fused2", layer_fused2},
     {"fused2e", layer_fused2e},   // fused2 with the shared expert forked at the layer start
     {"fused1e", layer_fused1e},   // fused1 with the shared expert forked at the layer start
+    {"fused3e", layer_fused3e},   // fused1e with the routed down on mk_dn_kernel (native gate/up)
 };
 
 // ---------------------------------------------------------------------------------------------------- setup

@@ -4284,7 +4284,9 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
-        launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
+        // STRATA_HC_ONE: gr_down_q8_fast_kernel<T, 4, true> + gr_up_q8_tc_kernel<T> as one launch (not in the profile, which stamps between the two)
+        if (!(stamp_buf == nullptr && hc_q8_tc_mode() == 1 && Q8_KC == 1024 && fused_gr_read_one(m.a, n_tok, xn_scratch, stream)))
+            launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
         const cudaError_t eq = cudaGetLastError();
         if (eq != cudaSuccess) {
             std::fprintf(stderr, "fused_gr_read_multi q8: %s\n", cudaGetErrorString(eq));

@@ -46,6 +46,7 @@
 #include "strata/kernels/native_router.hpp"
 #if defined(STRATA_HAVE_MK_FUSED)
 #include "strata/kernels/mk_moe_fused.hpp"
+#include "strata/kernels/mk_moe_experts.hpp"
 #endif
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -340,6 +341,17 @@ inline bool mk_fused_env_ok() {
 #else
     return false;
 #endif
+}
+// perf-3090 STRATA_MK_EARLY_SHEXP (default on; =0 off): with the fused front the shared expert forks at the top of the MoE block, before the
+// front (it only needs xm), not after the doorbell.  STRATA_MK_DN (default on; =0 off): the fused path's routed down step is mk_dn_kernel
+// (native gate/up + SwiGLU + q8_1 first), bitwise native_down_lds_kernel<12>.
+inline bool mk_early_shexp_env() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_MK_EARLY_SHEXP"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+inline bool mk_dn_env() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_MK_DN"); return e == nullptr || e[0] != '0'; }();
+    return on;
 }
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
@@ -2698,20 +2710,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return !e || e[0] != '0';
         }();
         const bool sh_fork = sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
-        const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
-        cudaStream_t sh_stream = sh_fork ? sh_cs_ : cs;
-        if (sh_fork && !sh_fork_late) {
-            note_prio_fork(cs);
-            cudaEventRecord(ev_fork_, cs);
-            cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
-        }
-        // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
-        // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (STRATA_DEC_BATCH=0: old)
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
-        // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
-        // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
-        const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
-        bool sg_ready = false;
         // perf-3090 STRATA_MK_FUSED: router projection, top-k, hit plan, doorbell + skip word and the experts' q8_1 image of xm in ONE launch
         // (mk_moe_front) where the window's routing is moe_route_window's batched pair, the plan / doorbell the device-hits skip form and the
         // q8_1 image the plain one.  Same ids_ / w_ / plan / m_ids_ slot / m_x_ / m_seq_ / skip_hit_ / nat_xq_ bytes as the kernels it replaces.
@@ -2723,6 +2722,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu &&
             !(tail_renorm_env && strata::core::tail_skip_rank() > 0))
             mk_front = true;
+#endif
+        // STRATA_MK_EARLY_SHEXP: the fused front forks the shared expert before it (it only needs xm), so it runs while the front is latency-bound
+        const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on() && !(mk_front && mk_early_shexp_env());
+        cudaStream_t sh_stream = sh_fork ? sh_cs_ : cs;
+        if (sh_fork && !sh_fork_late) {
+            note_prio_fork(cs);
+            cudaEventRecord(ev_fork_, cs);
+            cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+        }
+        // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
+        // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (STRATA_DEC_BATCH=0: old)
+        // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
+        // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
+        const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        bool sg_ready = false;
+#if defined(STRATA_HAVE_MK_FUSED)
         if (mk_front) {
             try {
                 const uint32_t ring_p = (uint32_t) ((l - lb_) * G + grp + 1);
@@ -2933,6 +2948,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs, n);   // (a group holds <= n entries)
             }
         };
+#if defined(STRATA_HAVE_MK_FUSED)
+        // perf-3090 STRATA_MK_DN: the device-hits experts with native gate/up (+ SwiGLU + q8_1) and mk_dn_kernel for the down rows, bitwise
+        // native_down_lds_kernel<12> (IQ4_XS gate/up, Q4_K down, n_embd 2048 / n_ff 512, 1-4 tokens); 0: not this layer, the caller runs `grouped`.
+        auto grouped_mk_dn = [&](float* dst_buf) -> int {   // 0: not this layer, 1: done, -1: failed (err set)
+            if (!mk_fused_ || !mk_dn_env() || !lay.native) return 0;
+            const auto& f = lay.fmt[(size_t) l];
+            if (f.gu_type != 23 || f.d_type != 12 || f.had_gu || f.had_d) return 0;
+#if STRATA_EXPERT_NIBBLE_BUILT
+            if (strata::core::nibble::layer(l).on) return 0;
+#endif
+            const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+            if (L.n_embd != 2048 || L.n_ff != 512 || L.tail_off != 0 || L.gu_nib ||
+                !strata::kernels::mk_moe_down_supported(n, capx, L.down_off, L.d_row))
+                return 0;
+            try {
+                void* hq = native_expert_grouped_gu(L, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap, nat_xq_ + (size_t) tb * (N / 32) * 36,
+                                                    hit_scratch_, cs);
+                strata::kernels::mk_moe_down(hq, n, pl, capx, dst_buf, L.down_off, L.d_row, cs);
+            } catch (const std::exception& e) { err = "verify mk down: " + std::string(e.what()); return -1; }
+            return 1;
+        };
+#endif
         bool hits_in_combine = false;
         bool mk_tail = false;   // STRATA_MK_FUSED: the wait, the CPU rows, the hit add and the combine ran as one launch
         if (ar_on()) {
@@ -2943,6 +2980,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else if (dev_hits) {
             strata::dispatch::note("experts layer: partial residency, device_hits_plan (--pcie-frac 0: no flagA/flagB spins, no PCIe staging)");
             stamp(l, 19, grp);
+#if defined(STRATA_HAVE_MK_FUSED)
+            const int mk_dn = grouped_mk_dn(hit_out);
+            if (mk_dn < 0) return false;
+            if (mk_dn == 0)
+#endif
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
             if (!l2pf.empty() && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&

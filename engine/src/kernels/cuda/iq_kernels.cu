@@ -6803,7 +6803,7 @@ int exp_mode() {
 #endif
 }
 #endif
-int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only, 3 gate/up only
+thread_local int g_exp_phase = 0;   // the bench (per thread: native_expert_grouped_gu sets it around a call): 0 all, 1 gate/up + swiglu + quantize only, 2 down only, 3 gate/up only
 #if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
 // The down projection's mode on Turing's default: mode 4 is slower than the CUDA layout once groups have 3+ entries
 // (12 x 3: 36.5 -> 40.8 us, 16 x 4: 56.9 -> 68.9) - windows of 4+ tokens (cap_groups > 30) keep mode 0 there.
@@ -7407,6 +7407,22 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); std::exit(1);
     }
     check("native_expert_grouped/down");
+}
+
+void* native_expert_grouped_gu(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                               const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
+                               int64_t cap_entries, const void* x_q8_1, void* scratch, void* stream) {
+    const int saved = g_exp_phase;
+    g_exp_phase = 1;
+    try {
+        native_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch, nullptr, stream, 0);
+    } catch (...) {
+        g_exp_phase = saved;
+        throw;
+    }
+    g_exp_phase = saved;
+    const size_t fa = ((size_t) cap_entries * (size_t) L.n_ff * sizeof(float) + 255) & ~(size_t) 255;
+    return (uint8_t*) scratch + 3 * fa;   // native_expert_grouped's hq
 }
 
 }  // namespace strata::kernels

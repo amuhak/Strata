@@ -75,6 +75,13 @@ constexpr int kFusedGrWideT = kWindowMaxT;
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
 
+/// STRATA_HC_ONE (default on; =0 off), CUDA, compiled geometry n_embd 2048 / hc 4 / hc_lr 256: the Q8_0 read of 1..4 tokens (BF16 inject rows,
+/// no q8_1 image) as ONE launch of one CTA per multiprocessor instead of gr_down_q8_fast_kernel + gr_up_q8_tc_kernel, bitwise their outputs.
+/// Returns false, launching nothing, when the read is not that case (or the card cannot hold the CTAs); `xn_scratch` as for fused_gr_read_multi.
+/// The CTAs synchronize through counters the kernel leaves zeroed, one set per distinct `xn_scratch` (16): reads that share a scratch must not
+/// run concurrently, which they cannot anyway.
+bool fused_gr_read_one(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream);
+
 /// The bench only: the AMD latency-hidden kernels on (1) or off (0); -1 = STRATA_GR_FAST.
 void fused_gr_set_fast(int on);
 /// The bench only: the v3 read's weight-prefetch kernels (STRATA_GR_V3_PF, bit 0 down / bit 1 up) for every read; -1 = the environment.

@@ -21,6 +21,8 @@
 //   --list              cases and variants
 //   --case a,b          cases      --variant a,b   variants (ref is always included)     --T 1,2,3,4   tokens (default 2)
 //   --save <file>       write per-(case, T, copy) output hashes of the (single) variant   --check <file>  compare with a saved file
+//   --prod              leave STRATA_IL5P / STRATA_SH_FAST / STRATA_HEAD_Q6W at the engine's defaults (on for sm_86): `ref` then runs the new production
+//                       paths.  Without it they are set to 0, so `ref` is the old kernels.  (Check: --save without, --check with --prod.)
 //   --no-timing / --no-check
 //   --runs N            repeat each timing N times (default 3; min and median printed)     --replays N  graph replays per run (default 100)
 //   --spacer <MiB>      between calls, a kernel that streams that many MiB (evicts L2); its graph alone is subtracted
@@ -88,6 +90,7 @@ const Case kCases[] = {
     {"out", 8, 4096, 2048, 40, 40, 1},
     {"attn_q", 8, 2048, 8192, 20, 10, 1},
     {"head", 14, 2048, 248320, 1, 1, 2},
+    {"dhead", 14, 2048, 40525, 8, 1, 2},   // the MTP draft head subset
     {"shexp", 8, 2048, 512, 40, 40, 3},
 };
 constexpr int kNCases = int(sizeof(kCases) / sizeof(kCases[0]));
@@ -151,10 +154,13 @@ void ref_mm(int type, const void* w, const void* xq, const void* xil, float* y, 
 void ref_shexp(const Call& c) {
     const Data& d = *c.d;
     const int n_ff = d.c->n_out, N = d.c->n_in;
-    native_mmvq(8, c.w(), c.xq(), c.y3(), N, n_ff, c.T, c.s);
-    native_mmvq(8, c.w2(), c.xq(), c.y2(), N, n_ff, c.T, c.s);
+    // the staged hooks (STRATA_SH_FAST) return false with the switch off (the default here), then these are the old calls
+    if (!native_q8_0_staged_pair(c.w(), c.w2(), c.xq(), c.y3(), c.y2(), N, n_ff, c.T, c.s)) {
+        native_mmvq(8, c.w(), c.xq(), c.y3(), N, n_ff, c.T, c.s);
+        native_mmvq(8, c.w2(), c.xq(), c.y2(), N, n_ff, c.T, c.s);
+    }
     native_swiglu_quantize_q8_1(c.y3(), c.y2(), d.xq2, n_ff, c.T, c.s);
-    native_mmvq(8, c.w3(), d.xq2, c.y(), n_ff, N, c.T, c.s);
+    if (!native_q8_0_staged(c.w3(), d.xq2, c.y(), n_ff, N, c.T, c.s)) native_mmvq(8, c.w3(), d.xq2, c.y(), n_ff, N, c.T, c.s);
 }
 void ref_fn(const Call& c) {
     if (c.d->c->kind == 3) { ref_shexp(c); return; }
@@ -169,141 +175,7 @@ void il_pf_fn(const Call& c) {
 
 // ------------------------------------------------------------------------------------------------ variants (kernels below)
 // ---- VARIANTS-BEGIN
-// Staged-row kernels.  One warp takes RPW rows: the row bytes are copied to shared memory with 16-byte cp.async (one wave of wide,
-// coalesced requests, all rows of the warp in flight at once), then every lane computes the SAME per-lane partial sums as the
-// production kernel (the block / fragment a thread owns, the accumulation order, ((s0 + s1) + s2) + s3, the same xor butterfly;
-// lane 0 stores - every lane of a butterfly ends with the same bits).  The arithmetic is the production traits' own load / dot code
-// reading the staged copy, so contraction and rounding are the production kernels'.
-__device__ __forceinline__ void cp16(void* sm, const void* g) {
-    const unsigned s = (unsigned) __cvta_generic_to_shared(sm);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(s), "l"(g) : "memory");
-}
-__device__ __forceinline__ void cp_wait_all() {
-    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
-}
-template <int ROWB, int RPW>
-__device__ __forceinline__ void stage_rows(uint8_t (&sm)[RPW][ROWB], const uint8_t* w, int row0, int n_out, int lane) {
-    static_assert(ROWB % 16 == 0, "rows are copied in 16-byte pieces");
-#pragma unroll
-    for (int r = 0; r < RPW; ++r) {
-        const uint8_t* g = w + std::size_t(min(row0 + r, n_out - 1)) * ROWB;
-#pragma unroll
-        for (int c = lane; c < ROWB / 16 + 31; c += 32)
-            if (c < ROWB / 16) cp16(&sm[r][c * 16], g + c * 16);
-    }
-}
-template <int NC, int RPW>
-__device__ __forceinline__ void finish_rows(float (&acc)[4][RPW][NC], float* y, int row0, int n_out, int lane) {
-#pragma unroll
-    for (int r = 0; r < RPW; ++r)
-#pragma unroll
-        for (int j = 0; j < NC; ++j) {
-            float t = acc[0][r][j];
-            t += acc[1][r][j];
-            t += acc[2][r][j];
-            t += acc[3][r][j];
-            t = warp_sum(t);
-            if (lane == 0 && row0 + r < n_out) y[std::size_t(j) * n_out + row0 + r] = t;
-        }
-}
-
-// ---- Q8_0 (SmallTraits<Q80Block, 8>): thread tid = 32 w + lane owns blocks 8 w + lane / 4 + 32 i, ints 2 (lane % 4), +1
-template <int NC, int BPR, int WPB, int RPW, bool PAIR>
-__launch_bounds__(WPB * 32)
-__global__ void q8w_kernel(const uint8_t* __restrict__ w, const Q81Block* x, float* y, int n_out, const uint8_t* __restrict__ w2, float* y2) {
-    using F = SmallTraits<Q80Block, 8>;
-    constexpr int ROWB = BPR * 34, IT = (BPR + 31) / 32;
-    constexpr bool PRE = BPR <= 64;   // the activation fragments are loaded while the row copy is in flight
-    __shared__ __align__(16) uint8_t sm[WPB][RPW][ROWB];
-    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
-    int bx = int(blockIdx.x);
-    if constexpr (PAIR) {
-        const int nbl = (n_out + WPB * RPW - 1) / (WPB * RPW);
-        if (bx >= nbl) { bx -= nbl; w = w2; y = y2; }
-    }
-    const int row0 = (bx * WPB + warp) * RPW;
-    stage_rows<ROWB, RPW>(sm[warp], w, row0, n_out, lane);
-    asm volatile("cp.async.commit_group;" ::: "memory");
-    const int kqs = 2 * (lane & 3), bl = lane >> 2;
-    struct XF { int u0, u1; float d1; };
-    XF xs[PRE ? 4 : 1][PRE ? IT : 1][NC];
-    if constexpr (PRE) {
-#pragma unroll
-        for (int v = 0; v < 4; ++v)
-#pragma unroll
-            for (int i = 0; i < IT; ++i) {
-                const int b = 8 * v + bl + 32 * i;
-                if (b < BPR) {
-#pragma unroll
-                    for (int j = 0; j < NC; ++j) {
-                        const Q81Block* xb = x + std::size_t(j) * BPR + b;
-                        xs[v][i][j].u0 = reinterpret_cast<const int*>(xb->qs)[kqs];
-                        xs[v][i][j].u1 = reinterpret_cast<const int*>(xb->qs)[kqs + 1];
-                        xs[v][i][j].d1 = __low2float(xb->ds);
-                    }
-                }
-            }
-    }
-    asm volatile("cp.async.wait_group 0;" ::: "memory");
-    __syncwarp();
-    float acc[4][RPW][NC] = {};
-#pragma unroll
-    for (int v = 0; v < 4; ++v)
-#pragma unroll
-        for (int i = 0; i < IT; ++i) {
-            const int b = 8 * v + bl + 32 * i;
-            if (b < BPR) {
-                XF xf[NC];
-#pragma unroll
-                for (int j = 0; j < NC; ++j) {
-                    if constexpr (PRE) xf[j] = xs[v][i][j];
-                    else {
-                        const Q81Block* xb = x + std::size_t(j) * BPR + b;
-                        xf[j].u0 = reinterpret_cast<const int*>(xb->qs)[kqs];
-                        xf[j].u1 = reinterpret_cast<const int*>(xb->qs)[kqs + 1];
-                        xf[j].d1 = __low2float(xb->ds);
-                    }
-                }
-#pragma unroll
-                for (int r = 0; r < RPW; ++r) {
-                    const F::W wv = F::load(reinterpret_cast<const Q80Block*>(&sm[warp][r][0]) + b, kqs);
-#pragma unroll
-                    for (int j = 0; j < NC; ++j) {
-                        int sumi = 0;
-                        sumi = STRATA_DP4A(wv.v[0], xf[j].u0, sumi);
-                        sumi = STRATA_DP4A(wv.v[1], xf[j].u1, sumi);
-                        acc[v][r][j] += wv.d0 * xf[j].d1 * float(sumi);
-                    }
-                }
-            }
-        }
-    finish_rows<NC, RPW>(acc, y, row0, n_out, lane);
-}
-template <int NC, int BPR, int WPB, int RPW>
-void q8w_launch_nc(const uint8_t* w, const void* x, float* y, int n_out, const uint8_t* w2, float* y2, cudaStream_t s) {
-    const unsigned nb = unsigned((n_out + WPB * RPW - 1) / (WPB * RPW));
-    if (w2) q8w_kernel<NC, BPR, WPB, RPW, true><<<2 * nb, WPB * 32, 0, s>>>(w, (const Q81Block*) x, y, n_out, w2, y2);
-    else q8w_kernel<NC, BPR, WPB, RPW, false><<<nb, WPB * 32, 0, s>>>(w, (const Q81Block*) x, y, n_out, nullptr, nullptr);
-}
-template <int BPR, int WPB, int RPW>
-void q8w_launch_bpr(int T, const uint8_t* w, const void* x, float* y, int n_out, const uint8_t* w2, float* y2, cudaStream_t s) {
-    switch (T) {
-    case 1: q8w_launch_nc<1, BPR, WPB, RPW>(w, x, y, n_out, w2, y2, s); break;
-    case 2: q8w_launch_nc<2, BPR, WPB, RPW>(w, x, y, n_out, w2, y2, s); break;
-    case 3: q8w_launch_nc<3, BPR, WPB, RPW>(w, x, y, n_out, w2, y2, s); break;
-    case 4: q8w_launch_nc<4, BPR, WPB, RPW>(w, x, y, n_out, w2, y2, s); break;
-    default: throw std::invalid_argument("q8w: T");
-    }
-}
-template <int WPB, int RPW>
-void q8w_run(int T, const uint8_t* w, const void* x, float* y, int n_in, int n_out, cudaStream_t s, const uint8_t* w2 = nullptr, float* y2 = nullptr) {
-    switch (n_in / 32) {
-    case 16: q8w_launch_bpr<16, WPB, RPW>(T, w, x, y, n_out, w2, y2, s); break;
-    case 64: q8w_launch_bpr<64, WPB, RPW>(T, w, x, y, n_out, w2, y2, s); break;
-    case 128: q8w_launch_bpr<128, WPB, RPW>(T, w, x, y, n_out, w2, y2, s); break;
-    default: throw std::invalid_argument("q8w: n_in");
-    }
-}
+// The staged-row kernels (q8w_kernel, il5p_kernel, q6w_kernel and their launchers) are the production ones in native_mmvq.cu, #included above.
 template <int WPB, int RPW>
 void q8w_fn(const Call& c) { q8w_run<WPB, RPW>(c.T, c.w(), c.xq(), c.y(), c.n_in(), c.n_out(), c.s); }
 
@@ -659,152 +531,18 @@ void il5x_fn(const Call& c) {
     }
 }
 
-// ---- persistent, software-pipelined il5x: a warp keeps NBUF - 1 rows of the next iterations' bytes in flight while it computes the
-// current row; the activation fragments, their scales and the min-dots are loaded / computed once per warp.  Rows go to warps in
-// a stride of the grid's warp count (every row is still one warp's, with il5x's arithmetic).
-template <int NC, int WPB, int NBUF, int MINB>
-__launch_bounds__(WPB * 32, MINB)
-__global__ void il5p_kernel(const uint8_t* __restrict__ w, const int* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y,
-                            int n_in, int n_out, int nwarps) {
-    using I = IlQ5K;
-    using F = I::F;
-    constexpr int ROWB = 8 * 176;
-    __shared__ __align__(16) uint8_t sm[WPB][NBUF][ROWB];
-    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
-    const int gw = int(blockIdx.x) * WPB + warp;
-    auto stage = [&](int buf, int row) {
-        const uint8_t* g = w + std::size_t(row) * ROWB;
-#pragma unroll
-        for (int c = lane; c < ROWB / 16 + 31; c += 32)
-            if (c < ROWB / 16) cp16(&sm[warp][buf][c * 16], g + c * 16);
-    };
-#pragma unroll
-    for (int b = 0; b < NBUF - 1; ++b) {
-        const int row = gw + b * nwarps;
-        if (row < n_out) stage(b, row);
-        asm volatile("cp.async.commit_group;" ::: "memory");
-    }
-    const auto x = q8_1_cols<NC, I::PM>(xq, xd, n_in / Q8K);
-    const int kqs = F::kqs(lane), sub = lane / F::T;
-    const int bq8 = 2 * ((kqs / 2) / 4), xp = (kqs / 2) % 4;
-    int u[4][4][NC];
-    float d8[4][2][NC];
-    int dot2[4][2][NC];
-#pragma unroll
-    for (int v = 0; v < 4; ++v)
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int b = (2 * v + sub) * F::KBY + bq8 + i;
-            x.u(b, xp, u[v][2 * i]);
-            x.u(b, xp + 4, u[v][2 * i + 1]);
-            x.scales(b, d8[v][i]);
-#pragma unroll
-            for (int c = 0; c < NC; ++c)
-                dot2[v][i][c] = STRATA_DP4A(0x01010101, u[v][2 * i][c], STRATA_DP4A(0x01010101, u[v][2 * i + 1][c], 0));
-        }
-    for (int k = 0;; ++k) {
-        const int row = gw + k * nwarps;
-        if (row >= n_out) break;
-        const int nr = gw + (k + NBUF - 1) * nwarps;
-        if (nr < n_out) stage((k + NBUF - 1) % NBUF, nr);
-        asm volatile("cp.async.commit_group;" ::: "memory");
-        asm volatile("cp.async.wait_group %0;" ::"n"(NBUF - 1) : "memory");
-        __syncwarp();
-        const uint8_t* srow = &sm[warp][k % NBUF][0];
-        float acc[4][1][NC];
-#pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            const int kbx = 2 * v + sub;
-            const F::W wv = F::load(reinterpret_cast<const F::Block*>(srow) + kbx, kqs);
-            const uint8_t* sc = reinterpret_cast<const uint8_t*>(wv.aux);
-            const uint8_t* m = sc + 2;
-            const float2 dm5f = __half22float2(wv.dm);
-            int v0i[2], v1i[2];
-#pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const int vl0i = (wv.vl[0] >> (4 * i)) & 0x0f0f0f0f;
-                const int vl1i = (wv.vl[1] >> (4 * i)) & 0x0f0f0f0f;
-                const int vh0i = ((wv.vh[0] >> i) << 4) & 0x10101010;
-                const int vh1i = ((wv.vh[1] >> i) << 4) & 0x10101010;
-                v0i[i] = vl0i | vh0i;
-                v1i[i] = vl1i | vh1i;
-            }
-#pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                float sumf_d = 0.0f;
-                float sumf_m = 0.0f;
-#pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    const int dot1 = STRATA_DP4A(v0i[i], u[v][2 * i][c], STRATA_DP4A(v1i[i], u[v][2 * i + 1][c], 0));
-                    sumf_d += d8[v][i][c] * i2f_small(dot1 * sc[i] + kI2fMagic);
-                    sumf_m += d8[v][i][c] * i2f_small(dot2[v][i][c] * m[i] + kI2fMagic);
-                }
-                float a = 0.0f;
-                a += dm5f.x * sumf_d - dm5f.y * sumf_m;
-                acc[v][0][c] = a;
-            }
-        }
-        __syncwarp();   // every lane has read the buffer the next stage overwrites
-        finish_rows<NC, 1>(acc, y, row, n_out, lane);
-    }
-}
 template <int WPB, int NBUF, int BPS, int MINB>
 void il5p_fn(const Call& c) {
     if (c.T < 2 || c.T > 4 || c.n_in() != 2048) { ref_fn(c); return; }
     const Q81IlParts parts = q8_1_il_parts(c.xil(), c.n_in(), c.T);
-    const int nwarps = 82 * BPS * WPB;
-    const unsigned nb = unsigned(82 * BPS);
-    const uint8_t* w = c.w();
-    switch (c.T) {
-    case 2: il5p_kernel<2, WPB, NBUF, MINB><<<nb, WPB * 32, 0, c.s>>>(w, parts.bm, parts.d, c.y(), c.n_in(), c.n_out(), nwarps); break;
-    case 3: il5p_kernel<3, WPB, NBUF, MINB><<<nb, WPB * 32, 0, c.s>>>(w, parts.bm, parts.d, c.y(), c.n_in(), c.n_out(), nwarps); break;
-    default: il5p_kernel<4, WPB, NBUF, MINB><<<nb, WPB * 32, 0, c.s>>>(w, parts.bm, parts.d, c.y(), c.n_in(), c.n_out(), nwarps); break;
-    }
+    il5p_launch<WPB, NBUF, BPS>(c.T, c.w(), parts.bm, parts.d, c.y(), c.n_in(), c.n_out(), c.s, 82);
 }
 
-// ---- Q6_K head (b6_mmvq_rows_kernel layout): thread lane of virtual warp v owns blocks v and v + 4, int lane; 8 blocks a row
-template <int NC, int WPB, int RPW>
-__launch_bounds__(WPB * 32)
-__global__ void q6w_kernel(const uint8_t* __restrict__ w, const Q81Block* x, float* y, int n_out) {
-    using XB = B6X<Q6KTraits>;
-    constexpr int ROWB = 8 * 210, XS = 2048 / Q8K;
-    __shared__ __align__(16) uint8_t sm[WPB][RPW][ROWB];
-    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
-    const int row0 = (int(blockIdx.x) * WPB + warp) * RPW;
-    stage_rows<ROWB, RPW>(sm[warp], w, row0, n_out, lane);
-    cp_wait_all();
-    __syncwarp();
-    float acc[4][RPW][NC] = {};
-#pragma unroll
-    for (int v = 0; v < 4; ++v)
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int b = v + 4 * i;
-            XB::X xv[NC];
-#pragma unroll
-            for (int j = 0; j < NC; ++j) xv[j] = XB::xload(x + std::size_t(j) * XS + b * Q6KTraits::KBY, lane);
-#pragma unroll
-            for (int r = 0; r < RPW; ++r) {
-                const XB::W wv = XB::wload(reinterpret_cast<const Q6KBlock*>(&sm[warp][r][0]) + b, lane);
-#pragma unroll
-                for (int j = 0; j < NC; ++j) acc[v][r][j] += XB::dot(wv, xv[j]);
-            }
-        }
-    finish_rows<NC, RPW>(acc, y, row0, n_out, lane);
-}
 template <int WPB, int RPW>
 void q6w_fn(const Call& c) {
     if (c.n_in() != 2048) { ref_fn(c); return; }
-    const unsigned nb = unsigned((c.n_out() + WPB * RPW - 1) / (WPB * RPW));
-    const Q81Block* x = (const Q81Block*) c.xq();
-    switch (c.T) {
-    case 1: q6w_kernel<1, WPB, RPW><<<nb, WPB * 32, 0, c.s>>>(c.w(), x, c.y(), c.n_out()); break;
-    case 2: q6w_kernel<2, WPB, RPW><<<nb, WPB * 32, 0, c.s>>>(c.w(), x, c.y(), c.n_out()); break;
-    case 3: q6w_kernel<3, WPB, RPW><<<nb, WPB * 32, 0, c.s>>>(c.w(), x, c.y(), c.n_out()); break;
-    default: q6w_kernel<4, WPB, RPW><<<nb, WPB * 32, 0, c.s>>>(c.w(), x, c.y(), c.n_out()); break;
-    }
+    q6w_launch<WPB, RPW>(c.T, c.w(), (const Q81Block*) c.xq(), c.y(), c.n_out(), c.s);
 }
-
 
 // bandwidth probe: streams the copy's weight bytes with 16-byte loads (4 independent loads a thread), no arithmetic; the ceiling for this size
 template <int UNR>
@@ -909,7 +647,7 @@ struct Opts {
     std::vector<int> Ts{2};
     const char* save = nullptr;
     const char* check = nullptr;
-    bool timing = true, verify = true, list = false;
+    bool timing = true, verify = true, list = false, prod = false;
     int runs = 3, replays = 100;
     double spacer_mib = 0;
 };
@@ -1024,6 +762,7 @@ int run(int argc, char** argv) {
         else if (a == "--T") { o.Ts.clear(); for (auto& t : split(next())) o.Ts.push_back(std::atoi(t.c_str())); }
         else if (a == "--save") o.save = next();
         else if (a == "--check") o.check = next();
+        else if (a == "--prod") o.prod = true;
         else if (a == "--no-timing") o.timing = false;
         else if (a == "--no-check") o.verify = false;
         else if (a == "--runs") o.runs = std::atoi(next());
@@ -1038,6 +777,13 @@ int run(int argc, char** argv) {
         std::printf("variants:\n");
         for (const Var& v : kVars) std::printf("  %-14s kinds 0x%x  %s\n", v.name, v.kinds, v.what);
         return 0;
+    }
+    if (!o.prod) {   // `ref` = the kernels the staged variants replace
+#ifdef _WIN32
+        _putenv_s("STRATA_IL5P", "0"); _putenv_s("STRATA_SH_FAST", "0"); _putenv_s("STRATA_HEAD_Q6W", "0");
+#else
+        setenv("STRATA_IL5P", "0", 1); setenv("STRATA_SH_FAST", "0", 1); setenv("STRATA_HEAD_Q6W", "0", 1);
+#endif
     }
     CK(cudaSetDevice(0));
     cudaDeviceProp prop;

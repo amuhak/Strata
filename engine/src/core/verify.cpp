@@ -3753,14 +3753,14 @@ bool Verifier::capture_commit(std::string& err) {
     return made;
 }
 
-void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0, int dev_from) {
+void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
     for (int t = 0; t < T; ++t) {
-        if (dev_from < 0 || t < dev_from) h_tok_[t] = tokens[t];   // (prelaunch_gated: the later tokens are the device's to write)
+        h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
         const int32_t pos_t = (int32_t) (pos0 + t);
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
@@ -3928,67 +3928,6 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     return true;
 }
 
-// STRATA_ASYNC_STEP=2: whether prelaunch_gated can launch a window of T rows at pos0 now: one stage (no layer split, no peer), the
-// doorbell graph (the zero-doorbell variant keeps run()'s own launch order), the window already captured.
-bool Verifier::can_prelaunch_gated(int T, int64_t pos0) {
-#if defined(STRATA_GPU_METAL)
-    (void) T; (void) pos0;
-    return false;
-#else
-    const OnDevice on_device(device_);
-    if (g_ == nullptr || ss_ == nullptr || T < 1 || T > max_t_ || T > strata::kernels::kVerifyMaxT) return false;
-    static bool said = false;
-    const auto no = [&](const char* why) { if (!said) { said = true; std::fprintf(stderr, "strata verify: early launch not possible: %s\n", why); } return false; };
-    if (prelaunched_ != 0) return no("a window is prelaunched");
-    if (next_ != nullptr) return no("next_");
-    if (lb_ != 0 || le_ != g_->n_layers) return no("layer range");
-    if (peer_autonomous_) return no("peer autonomous");
-    if (batch_rec_ || tap_split_) return no("batch/tap");
-    if (released_.load()) return no("released");
-    if (ext_stream_ != nullptr) return no("ext stream");
-    if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) return no("context end");
-    refresh_ar();
-    if (ar_on()) return no("all-resident graph");
-    const int sel = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
-    if ((ar_off_ ? exec_nr_[sel][T] : exec_[sel][T]) == nullptr) return no("window not captured");
-    if (commit_exec_ == nullptr) return no("commit not captured");
-    return true;
-#endif
-}
-
-bool Verifier::prelaunch_gated(int T, const int32_t* tokens, int64_t pos0, int dev_from, cudaEvent_t wait, std::string& err) {
-#if defined(STRATA_GPU_METAL)
-    (void) T; (void) tokens; (void) pos0; (void) dev_from; (void) wait;
-    err = "verify: prelaunch_gated is not available here";
-    return false;
-#else
-    const OnDevice on_device(device_);
-    if (!can_prelaunch_gated(T, pos0)) { err = "verify: prelaunch_gated: the window cannot be launched early"; return false; }
-    if (pre_launch_ && !pre_launch_(cs_, err)) return false;   // as run() before its launch (the residency table's patches)
-    last_batch_ = false;
-    split_logits_materialized_ = false;
-    sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
-    cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
-    const Clock::time_point t0 = Clock::now();
-    stage_inputs(T, tokens, pos0, dev_from);
-    if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    trace_ev("WINDOW", -1, -1, pos0 * 16 + T);
-    ms_host += ms_since(t0);
-    if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
-    strata::dispatch::Stats::get().graph_launch(T, 1);
-    cudaError_t le = wait != nullptr ? cudaStreamWaitEvent(cs_, wait, 0) : cudaSuccess;
-    if (le != cudaSuccess) { err = std::string("verify: prelaunch_gated: stream wait: ") + cudaGetErrorString(le); return false; }
-    le = cudaGraphLaunch(exec_t, cs_);
-    trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-    if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
-    (void) cudaStreamQuery(cs_);
-    prelaunched_ = T;
-    gated_dev_from_ = dev_from < 0 ? T : dev_from;
-    return true;
-#endif
-}
-
 #if defined(STRATA_GPU_METAL)
 // #879's device row check on the Metal port: CUDA scans every head window's logits rows in the graph
 // (logits_nonfinite_rows); the port has no such kernel, and its samplers answer the CUDA final reduction's own
@@ -4086,16 +4025,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // or this thread would serve the window as the other variant
     const bool pre = prelaunched_ == T;
     prelaunched_ = 0;
-    if (pre && gated_dev_from_ < T) {   // prelaunch_gated: the tokens the device wrote must be the ones this call was given
-        for (int t = gated_dev_from_; t < T; ++t) {
-            if (((volatile int32_t*) h_tok_)[t] != tokens[t]) {
-                err = "verify: the early-launched window's token " + std::to_string(t) + " differs from the host's";
-                return false;
-            }
-            last_tokens_[t] = tokens[t];
-        }
-    }
-    gated_dev_from_ = 1 << 30;
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)

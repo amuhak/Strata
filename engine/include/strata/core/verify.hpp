@@ -337,14 +337,6 @@ public:
     /// Waits for the last commit graph when commit() did not (an event recorded after it, not the whole device);
     /// false with `err` when it failed.  Free when nothing is pending.
     bool wait_commit(std::string& err);
-
-    /// STRATA_ASYNC_STEP=2: launch the next window's graph BEFORE the drafter has produced the window's second token.  The graph's
-    /// stream waits on `wait` (an event the caller recorded after the drafter's graph and the copy of its token into token_slot(1));
-    /// inputs are staged here except the tokens from index `dev_from` on, which the device writes.  run() with the same T, tokens and
-    /// pos0 then serves the host side as after prelaunch().  Single-stage doorbell windows only (can_prelaunch_gated).
-    bool can_prelaunch_gated(int T, int64_t pos0);
-    bool prelaunch_gated(int T, const int32_t* tokens, int64_t pos0, int dev_from, cudaEvent_t wait, std::string& err);
-    int32_t* token_slot(int t) const { return m_tok_ + t; }   ///< the device alias of the mapped token staging
     /// #5188 (--prefill-head-alias): every captured window graph is destroyed, so the next window of each size captures
     /// again and reads the buffers where they are now (the output head came back at another address).  Refuses (false)
     /// while a prelaunched window is pending.  `dropped`: how many graphs were destroyed.
@@ -657,7 +649,6 @@ private:
     uint32_t* hdrop_d_ = nullptr;
     bool handoff_failed(std::string& err) const;   ///< the bounded hand-off wait timed out in the last window
     int prelaunched_ = 0;                ///< prelaunch ran for a window of this size: run skips staging + launch
-    int gated_dev_from_ = 1 << 30;       ///< prelaunch_gated: the tokens from here on were written by the device (run checks them)
     /// The overlapped split: stage this window's inputs and launch its graph now (the graph waits on the hand-off
     /// flag); `run` then only serves the host side.  Called on a helper thread while the previous stage runs.
     bool prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
@@ -665,7 +656,7 @@ private:
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
-    void stage_inputs(int T, const int32_t* tokens, int64_t pos0, int dev_from = -1);
+    void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);

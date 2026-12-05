@@ -571,6 +571,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(mk_moe_bench PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
   endif()
 
+  # standalone benchmark of the hyper-connection read (production Q8_0 sm_86 kernels) for speed-up experiments; built only by name:
+  # cmake --build <dir> --target mk_hc_bench
+  if(STRATA_ENABLE_CUDA)
+    add_executable(mk_hc_bench EXCLUDE_FROM_ALL tests/cuda/mk_hc_bench.cu)
+    target_include_directories(mk_hc_bench PRIVATE ${_strata_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda)
+    target_link_libraries(mk_hc_bench PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+  endif()
+
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
   # against llama.cpp by tools/qwen35/; the engine itself does not run the family yet
   add_executable(strata-q36ref src/qwen35/q36ref.cu)

@@ -20,7 +20,9 @@
 //   (default)           graph timing (40 layers and 1 layer), per-step breakdown, bytes/bandwidth
 //   --save <file>       write the reference outputs (per layer: ids[2][8], weights[2][8], bo[2][2048])
 //   --check <file>      compare this run's outputs with a saved file
-//   --variant <name>    ref (default), front (fused steps 1-4+6), tail (fused 8-10+12), fused1 (both); add more in kVariants
+//   --variant <name>    ref (default), front (fused steps 1-4+6), tail (fused 8-10+12), fused1 (both), fused2 (fused1 + mk_moe_experts: the expert stage as
+//                       two rebuilt kernels), fused1e / fused2e (shared expert forked at the layer start instead of after the doorbell); add more in kVariants
+//   --skip <mask>       leave step i out of the timed graphs (bit i, i = step index: 16 = shared expert), timing experiments only
 //   --no-timing         outputs only (save / check)
 //   --stress <n>        n random corner-case trials: the fused front vs the engine's separate kernels, byte for byte
 //   --no-ablate         skip the leave-one-out graphs
@@ -42,6 +44,7 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/mk_moe_experts.hpp"
 #include "strata/kernels/mk_moe_fused.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
@@ -141,6 +144,7 @@ struct Ctx {
     uint32_t *m_seq = nullptr, *m_flag = nullptr, *h_flag = nullptr;
     uint32_t* skip_hit = nullptr;   // plain device memory
     void* front_ws = nullptr;       // mk_moe_front's workspace (zeroed once; the kernel resets its counters)
+    void* exp_hq = nullptr;         // mk_moe_experts' h scratch
     int64_t ids_stride = TK;
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     uint32_t skip = 0;   // --ablate: bit i = leave step i out (outputs are then meaningless; timing only)
@@ -185,7 +189,7 @@ using LayerFn = void (*)(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const 
 
 // FUSE_F: steps 1-4 and 6 in ONE launch (mk_moe_front); FUSE_T: steps 8-10 and 12 in ONE launch (mk_moe_tail).  Fused steps report 0 us after the
 // first of their step marks (the fused kernel's time lands on S_PROJ / S_WAIT); the skip bits of the other fused steps are ignored.
-template <bool FUSE_F, bool FUSE_T>
+template <bool FUSE_F, bool FUSE_T, bool FUSE_E = false, bool EARLY_SH = false>
 void layer_impl(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr) {
     const LayerW& w = c.lw[(size_t) l];
     const float* x = c.x + (size_t) l * T * N;
@@ -198,6 +202,26 @@ void layer_impl(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr
     const int64_t cap = (int64_t) T * K;
     pr.begin(cs);
     auto sk = [&](int step) { return (c.skip >> step) & 1u; };
+    // 5: the shared expert (sh_fork_late: forked after the doorbell; EARLY_SH: forked at the layer's start, so it runs while the front is latency-bound)
+    const bool no_sh = sk(S_SHARED);
+    auto shared_stage = [&]() {
+        if (sh && !no_sh) {
+            CK(cudaEventRecord(c.ev_fork, cs));
+            CK(cudaStreamWaitEvent(sh, c.ev_fork, 0));
+        }
+        if (!no_sh) {
+            k::NativeSharedWeights nsw;
+            nsw.gate_type = GGML_Q8_0; nsw.gate_data = w.sh_gate;
+            nsw.up_type = GGML_Q8_0; nsw.up_data = w.sh_up;
+            nsw.down_type = GGML_Q8_0; nsw.down_data = w.sh_down;
+            nsw.q8_1 = c.sh_xq;      // sh_fork: sh_xq_, no interleaved scratch (also used inline here, so the kernels are the graph's)
+            nsw.q8_1_il = nullptr;
+            cudaStream_t ss = sh ? sh : cs;
+            k::shared_expert_multi(T, x, c.sh_bf16, nsw, w.sh_gi, c.sh_gate, c.sh_up, c.sh_g, c.shared, N, FF, ss, nullptr, 0);
+            if (sh) CK(cudaEventRecord(c.ev_join, sh));
+        }
+    };
+    if (EARLY_SH) shared_stage();
     if (FUSE_F) {
         if (!sk(S_PROJ))
             k::mk_moe_front(x, w.router, T, c.front_ws, ids, wt, res, c.cache_base, c.slot_off_d, c.blob, c.plan, c.plan_cap, c.m_x,
@@ -218,29 +242,15 @@ void layer_impl(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr
                                          c.m_seq, c.skip_hit, ring, cs);
         pr.done(S_BELL, cs);
     }
-    // 5: the shared expert (sh_fork_late: forked after the doorbell)
-    const bool no_sh = sk(S_SHARED);
-    if (sh && !no_sh) {
-        CK(cudaEventRecord(c.ev_fork, cs));
-        CK(cudaStreamWaitEvent(sh, c.ev_fork, 0));
-    }
-    if (!no_sh) {
-        k::NativeSharedWeights nsw;
-        nsw.gate_type = GGML_Q8_0; nsw.gate_data = w.sh_gate;
-        nsw.up_type = GGML_Q8_0; nsw.up_data = w.sh_up;
-        nsw.down_type = GGML_Q8_0; nsw.down_data = w.sh_down;
-        nsw.q8_1 = c.sh_xq;      // sh_fork: sh_xq_, no interleaved scratch (also used inline here, so the kernels are the graph's)
-        nsw.q8_1_il = nullptr;
-        cudaStream_t ss = sh ? sh : cs;
-        k::shared_expert_multi(T, x, c.sh_bf16, nsw, w.sh_gi, c.sh_gate, c.sh_up, c.sh_g, c.shared, N, FF, ss, nullptr, 0);
-        if (sh) CK(cudaEventRecord(c.ev_join, sh));
-    }
+    if (!EARLY_SH) shared_stage();
     pr.done(S_SHARED, cs);
     // 6: the experts' q8_1 image of the input
     if (!FUSE_F && !sk(S_QUANT)) k::quantize_q8_1_rows(x, T, N, c.nat_xq, cs);
     pr.done(S_QUANT, cs);
     // 7: the grouped experts (VRAM hits)
-    if (!sk(S_EXPERTS)) k::native_expert_grouped(c.lay, pv.ptr, pv.start, pv.counts, pv.dst, pv.tok, cap, cap, c.nat_xq, c.hit_scratch, c.hit_out, cs, 0);
+    if (sk(S_EXPERTS)) {}
+    else if (FUSE_E) k::mk_moe_experts(c.nat_xq, T, c.plan, c.plan_cap, c.exp_hq, c.hit_out, c.lay.gu_row, c.lay.up_off, c.lay.down_off, c.lay.d_row, cs);
+    else k::native_expert_grouped(c.lay, pv.ptr, pv.start, pv.counts, pv.dst, pv.tok, cap, cap, c.nat_xq, c.hit_scratch, c.hit_out, cs, 0);
     pr.done(S_EXPERTS, cs);
     if (FUSE_T) {
         // 11: join the shared expert, then 8-10 + 12 in one launch
@@ -270,6 +280,9 @@ void layer_ref(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr)
 void layer_front(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr) { layer_impl<true, false>(c, l, cs, sh, pr); }
 void layer_tail(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr) { layer_impl<false, true>(c, l, cs, sh, pr); }
 void layer_fused1(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr) { layer_impl<true, true>(c, l, cs, sh, pr); }
+void layer_fused2(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr) { layer_impl<true, true, true>(c, l, cs, sh, pr); }
+void layer_fused2e(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr) { layer_impl<true, true, true, true>(c, l, cs, sh, pr); }
+void layer_fused1e(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr) { layer_impl<true, true, false, true>(c, l, cs, sh, pr); }
 
 
 struct Variant {
@@ -281,6 +294,9 @@ const Variant kVariants[] = {
     {"front", layer_front},
     {"tail", layer_tail},
     {"fused1", layer_fused1},
+    {"fused2", layer_fused2},
+    {"fused2e", layer_fused2e},   // fused2 with the shared expert forked at the layer start
+    {"fused1e", layer_fused1e},   // fused1 with the shared expert forked at the layer start
 };
 
 // ---------------------------------------------------------------------------------------------------- setup
@@ -320,6 +336,7 @@ struct Opts {
     uint64_t seed = 20240611;
     float xstd = 0.333f, noise = 0.9f;   // token 1 = token 0 + (noise * xstd = 0.3) * N(0,1); xstd tuned for ~13 distinct experts / 16 picks
     bool timing = true, ablate = true;
+    uint32_t skip = 0;   // --skip <mask>: bit i = leave step i out of every graph (timing experiments; outputs meaningless)
 };
 
 void build_model(Ctx& c, const Opts& o) {
@@ -433,6 +450,7 @@ void build_model(Ctx& c, const Opts& o) {
     *(volatile uint32_t*) c.h_flag = 0x7fffffffu;   // wait_flag_ge never blocks
     c.skip_hit = (uint32_t*) dmalloc(64);
     c.front_ws = dmalloc(k::mk_moe_front_ws_bytes());
+    c.exp_hq = dmalloc(k::mk_moe_experts_hq_bytes(c.plan_cap));
     CK(cudaEventCreateWithFlags(&c.ev_fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&c.ev_join, cudaEventDisableTiming));
 }
@@ -743,6 +761,7 @@ int main(int argc, char** argv) {
         else if (a == "--stress") o.stress = std::atoi(next());
         else if (a == "--no-timing") o.timing = false;
         else if (a == "--no-ablate") o.ablate = false;
+        else if (a == "--skip") o.skip = (uint32_t) std::strtoul(next(), nullptr, 0);
         else if (a == "--list") { for (const auto& v : kVariants) std::printf("%s\n", v.name); return 0; }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 1; }
     }
@@ -832,6 +851,7 @@ int main(int argc, char** argv) {
         if (!same) rc = 1;
     }
     if (!o.timing) return rc;
+    if (o.skip) { c.skip = o.skip; g_full = capture(c, var->fn, c.L, cs, sh, nullptr, true); }
 
     // ---- 1. graph timing
     std::printf("\n== graph replays (%d warm-up, %d timed), GPU time per replay ==\n", o.warmup, o.replays);

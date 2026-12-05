@@ -4118,6 +4118,14 @@ std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
     return std::size_t(n_in / Q8K) * std::size_t(native_q8_1_il_cp(ncols)) * (16 * sizeof(int) + sizeof(float));
 }
 
+void native_q8_1_il_export(void* x_il, int n_in, int ncols, int** bm, int** pm, float** dl, int* cp) {
+    const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
+    *bm = const_cast<int*>(parts.bm);
+    *pm = const_cast<int*>(parts.pm);
+    *dl = const_cast<float*>(parts.d);
+    *cp = native_q8_1_il_cp(ncols);
+}
+
 void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
     if (ncols < 2 || ncols > 4) throw std::invalid_argument("native_quantize_q8_1_il requires 2 <= ncols <= 4");
@@ -4628,6 +4636,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
 }
 
 #else  // HIP: no interleaved path
+void native_q8_1_il_export(void*, int, int, int**, int**, float**, int*) { throw std::invalid_argument("native_q8_1_il_export is CUDA only"); }
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) { return native_q8_1_bytes(n_in, ncols) * 2; }
 void native_quantize_q8_1_il(const float*, void*, void*, int, int, void*) {
     throw std::invalid_argument("native_quantize_q8_1_il is CUDA only");

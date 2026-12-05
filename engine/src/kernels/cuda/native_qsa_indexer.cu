@@ -125,7 +125,11 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, RopeTab rt) {
+                        const int32_t* __restrict__ mtab, RopeTab rt, float* __restrict__ snap = nullptr) {
+    if (snap != nullptr) {   // perf-3090: the window's tail snapshot (the copy_from_mapped before the append), taken before the body rewrites the tail
+        for (int j = threadIdx.x; j < (R - 1) * D; j += blockDim.x) snap[j] = tail[j];
+        __syncthreads();
+    }
     append_body<TAB>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
                      theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
 }
@@ -289,11 +293,11 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     if (rt.cos != nullptr)
         append<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,b.tail_snap);
     else
         append<false><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,b.tail_snap);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

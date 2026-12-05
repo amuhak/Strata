@@ -415,6 +415,121 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     }
 }
 
+// STRATA_GDN_FUSE (perf-3090): gdn_conv_l2_multi_kernel + gdn_step_norm_multi_kernel<true, Q> in ONE launch, for a window
+// that keeps no state / history itself (rows [0, T) all produce outputs, no n_keep).  Block `head` computes the conv + SiLU
+// (+ the L2 norm of the q / k heads, the same 128-channel butterfly and warp-partial sum) of the channels its recurrence reads -
+// q and k of head % h_k, v of its own head - into shared memory, rows [0, T); the block with head < h_k (and every block for v)
+// also stores them to `h`, where the commit graph reads them.  The recurrence below is gdn_step_norm_multi_kernel's loop with
+// its operands read from those tables instead of from `h`: the same operations in the same order, the state loads issued
+// before the conv so they overlap it.  The conv's arithmetic is gdn_conv_l2_body's (gdn_conv_silu below is its expression).
+constexpr int kFuseMaxT = 8;
+__device__ __forceinline__ float gdn_conv_silu(const float* __restrict__ hist, const float* __restrict__ qkv,
+                                               const float* __restrict__ w, int C, int c, int t) {
+    float win[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int src = t + j;
+        win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+    }
+    const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
+    float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    return sum / (1.0f + __expf(-sum));
+}
+
+template <bool Q>
+__global__ void __launch_bounds__(S * RG) gdn_conv_step_norm_kernel(float* __restrict__ state, const float* __restrict__ hist,
+                                                                    const float* __restrict__ qkv, const float* __restrict__ cw,
+                                                                    float* __restrict__ hbuf, int C,
+                                                                    const float* __restrict__ gate,
+                                                                    const float* __restrict__ beta,
+                                                                    const float* __restrict__ z,
+                                                                    const float* __restrict__ gamma, float eps_l2, float eps,
+                                                                    float* __restrict__ y, int h_k, int h_v, int T,
+                                                                    GdnQ81* __restrict__ xq) {
+    __shared__ float tq[kFuseMaxT][S], tk[kFuseMaxT][S], tv[kFuseMaxT][S];
+    __shared__ float part[2][kFuseMaxT][S / 32];
+    __shared__ float red_kv[RG][S];
+    __shared__ float red_o[RG][S];
+    __shared__ float wsum[S / 32];
+    const int head = blockIdx.x;
+    const int col = threadIdx.x;
+    const int rg = threadIdx.y;
+    const int tid = rg * S + col, lane = tid & 31, wi = (tid >> 5) & 3;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const float gam = (rg == 0) ? gamma[col] : 0.0f;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = __ldg(&base[r * row_stride]);
+    // conv + SiLU (+ L2) of this block's q (rg 0), k (rg 1) and v (rg 2) channels, tokens [0, T)
+    if (rg < 3) {
+        float (*tbl)[S] = rg == 0 ? tq : (rg == 1 ? tk : tv);
+        const int c = rg == 0 ? qh * S + col : (rg == 1 ? qk + qh * S + col : 2 * qk + head * S + col);
+        for (int t = 0; t < T; ++t) {
+            const float yv = gdn_conv_silu(hist, qkv, cw, C, c, t);
+            tbl[t][col] = yv;
+            if (rg < 2) {
+                float sq = yv * yv;
+                for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+                if (lane == 0) part[rg][t][wi] = sq;
+            }
+        }
+    }
+    __syncthreads();
+    if (rg < 3) {
+        float (*tbl)[S] = rg == 0 ? tq : (rg == 1 ? tk : tv);
+        const int c = rg == 0 ? qh * S + col : (rg == 1 ? qk + qh * S + col : 2 * qk + head * S + col);
+        const bool store = rg == 2 || head < h_k;
+        for (int t = 0; t < T; ++t) {
+            float yv = tbl[t][col];
+            if (rg < 2) {
+                const float ss = part[rg][t][0] + part[rg][t][1] + part[rg][t][2] + part[rg][t][3];
+                yv *= rsqrtf(ss + eps_l2);
+                tbl[t][col] = yv;
+            }
+            if (store) hbuf[(size_t) t * C + c] = yv;
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        __syncthreads();
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], tk[t][rg * RPG + r], kv);
+        red_kv[rg][col] = kv;
+        __syncthreads();
+        const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
+        const float delta = (tv[t][col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], tk[t][rg * RPG + r] * delta);
+            o = fmaf(s[r], tq[t][rg * RPG + r], o);
+        }
+        red_o[rg][col] = o;
+        __syncthreads();
+        float oc = 0.0f, sq_part = 0.0f;
+        if (rg == 0) {
+            oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
+            sq_part = oc * oc;
+        }
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
+        __syncthreads();
+        if (rg == 0) {
+            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+            const float scale = rsqrtf(ss / (float) S + eps);
+            const float zz = z[(size_t) t * value_dim + head * S + col];
+            const float yv = oc * scale * gam * (1.0f / (1.0f + __expf(-zz)));
+            y[(size_t) t * value_dim + head * S + col] = yv;
+            if constexpr (Q) gdn_q8_1_store(xq, (size_t) t * value_dim + head * S + col, yv);
+        }
+    }
+}
+
 // S25 (STRATA_GDN_SPLIT=1): the same recurrence with each head's 128 state columns over 4 blocks of 32 columns
 // (128 threads: the same (column, row group) threads, each with the same 32 state rows), so 4x the blocks of
 // gdn_step_norm_multi_kernel - which ran one 512-thread block per head (32 blocks) and read the 2 MB state of a layer
@@ -1378,6 +1493,25 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr);
     }
     check("gdn_step_norm_multi");
+}
+
+bool gdn_conv_step_norm_supported(int channels, int h_k, int h_v, int n_tok) {
+    return h_k > 0 && h_v % h_k == 0 && n_tok >= 1 && n_tok <= kFuseMaxT && channels == S * (2 * h_k + h_v);
+}
+
+bool gdn_conv_step_norm_multi(float* state, const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                               const float* gate, const float* beta, const float* z, const float* gamma, float eps_l2, float eps,
+                               float* y, int h_k, int h_v, int n_tok, void* xq_out, void* stream) {
+    if (!state || !history || !qkv || !conv_w || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k ||
+        n_tok < 1 || n_tok > kFuseMaxT || channels != S * (2 * h_k + h_v))
+        return false;
+    GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
+    const dim3 g1((unsigned) h_v), b1(S, RG);
+    cudaStream_t st = (cudaStream_t) stream;
+    if (xq) gdn_conv_step_norm_kernel<true><<<g1, b1, 0, st>>>(state, history, qkv, conv_w, h, channels, gate, beta, z, gamma, eps_l2, eps, y, h_k, h_v, n_tok, xq);
+    else gdn_conv_step_norm_kernel<false><<<g1, b1, 0, st>>>(state, history, qkv, conv_w, h, channels, gate, beta, z, gamma, eps_l2, eps, y, h_k, h_v, n_tok, nullptr);
+    check("gdn_conv_step_norm_multi");
+    return true;
 }
 
 namespace {

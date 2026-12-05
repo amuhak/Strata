@@ -47,6 +47,15 @@ struct FusedGrArgs {
     /// bytes native_quantize_q8_1 would write); q8_cnt = n_embd / 32 zeroed counters owned by the caller (token 0's)
     uint8_t* q8_mixed = nullptr;
     unsigned* q8_cnt = nullptr;
+    /// perf-3090 STRATA_HC_QONE (fused_gr_read_one only; every token or none): also write `mixed`'s q8_1 image here (the bytes
+    /// native_quantize_q8_1 would write for that token's row); with q8_il_bm (token 0's args) also the interleaved copy
+    /// native_quantize_q8_1_il / native_q8_1_interleave write (q8_il_cp, native_q8_1_il_export).  fused_gr_read_multi returns true
+    /// when the one-launch read wrote them, false (nothing written) otherwise.
+    uint8_t* q8_one = nullptr;
+    int* q8_il_bm = nullptr;
+    int* q8_il_pm = nullptr;
+    float* q8_il_dl = nullptr;
+    int q8_il_cp = 0;
     /// STRATA_HC_Q8: non-null when w_down / w_up hold int8 codes (same [row][col] layout) with one fp32 scale per
     /// 32 contiguous values here ([row][col / 32]).  w_inject stays bf16.
     const float* s_down = nullptr;

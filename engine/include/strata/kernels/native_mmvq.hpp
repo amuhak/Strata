@@ -173,6 +173,9 @@ constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 
 std::size_t native_q8_1_il_bytes(int n_in, int ncols);
 // Writes the interleaved copy of 2..4 columns of plain q8_1 blocks (native_quantize_q8_1's, or a fused producer's)
 // to x_il (native_q8_1_il_bytes): the same values in the same bytes.
+/// perf-3090: the three arrays and the column pitch of the interleaved copy in `x_il` (what native_quantize_q8_1_il writes), for a producer that
+/// writes the copy itself (the one-launch hyper-connection read).  CUDA only.
+void native_q8_1_il_export(void* x_il, int n_in, int ncols, int** bm, int** pm, float** dl, int* cp);
 /// native_quantize_q8_1 and native_q8_1_interleave in one launch (CUDA): the same bytes in both buffers.
 void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream);
 void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream);

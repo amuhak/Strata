@@ -4285,14 +4285,15 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     cudaStream_t st = (cudaStream_t) stream;
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
         // STRATA_HC_ONE: gr_down_q8_fast_kernel<T, 4, true> + gr_up_q8_tc_kernel<T> as one launch (not in the profile, which stamps between the two)
-        if (!(stamp_buf == nullptr && hc_q8_tc_mode() == 1 && Q8_KC == 1024 && fused_gr_read_one(m.a, n_tok, xn_scratch, stream)))
+        const bool one = stamp_buf == nullptr && hc_q8_tc_mode() == 1 && Q8_KC == 1024 && fused_gr_read_one(m.a, n_tok, xn_scratch, stream);
+        if (!one)
             launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
         const cudaError_t eq = cudaGetLastError();
         if (eq != cudaSuccess) {
             std::fprintf(stderr, "fused_gr_read_multi q8: %s\n", cudaGetErrorString(eq));
             std::exit(1);
         }
-        return q8;
+        return q8 || (one && a[0].q8_one != nullptr);   // perf-3090: the one-launch read wrote the q8_1 image (STRATA_HC_QONE)
     }
     if (rdna_gr_enabled()) {
         rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);

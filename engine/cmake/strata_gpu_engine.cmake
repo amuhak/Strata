@@ -580,6 +580,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(mk_hc_bench PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
   endif()
 
+  # bitwise check + timing of the perf-3090 small-kernel fusions (GDN conv + step_norm + q8_1, ...); built only by name:
+  # cmake --build <dir> --target mk_fuse_bench
+  if(STRATA_ENABLE_CUDA)
+    add_executable(mk_fuse_bench EXCLUDE_FROM_ALL tests/cuda/mk_fuse_bench.cu)
+    target_include_directories(mk_fuse_bench PRIVATE ${_strata_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda)
+    target_link_libraries(mk_fuse_bench PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+  endif()
+
   # standalone benchmark of the decode window's dense mat-vecs (GDN Q5_K interleaved, Q8_0 multi-column, the Q6_K head) with bitwise
   # speed-up variants; it compiles native_mmvq.cu into its own object (the production kernels are file-local), so it needs that
   # file's flags; built only by name: cmake --build <dir> --target mk_dense_bench

@@ -31,6 +31,7 @@
 
 #include "strata/core/nv_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 
 #include "s26_tsum.cuh"
 
@@ -166,6 +167,24 @@ void read_ref(Ctx& c, int r, cudaStream_t cs) {
     k::FusedGrArgs fa[k::kFusedGrMaxT];
     fill_args(c, r, fa);
     k::fused_gr_read_multi(fa, c.T, c.scratch, (void*) cs, nullptr, 0);
+}
+
+// perf-3090 STRATA_HC_QONE: the production read with the one-launch kernel also writing mixed's q8_1 image (and, with `g_qone_il`, the interleaved copy).
+uint8_t* g_qone_xq = nullptr;   // [T][N/32] x 36 bytes
+uint8_t* g_qone_il = nullptr;   // native_q8_1_il_bytes(N, T)
+bool g_qone_with_il = true;
+void read_qone(Ctx& c, int r, cudaStream_t cs) {
+    k::FusedGrArgs fa[k::kFusedGrMaxT];
+    fill_args(c, r, fa);
+    if (r & 1) { k::fused_gr_read_multi(fa, c.T, c.scratch, (void*) cs, nullptr, 0); return; }   // (the mixer-side reads only)
+    int *bm = nullptr, *pm = nullptr; float* dl = nullptr; int cp = 0;
+    if (g_qone_with_il && c.T >= 2) k::native_q8_1_il_export(g_qone_il, N, c.T, &bm, &pm, &dl, &cp);
+    for (int t = 0; t < c.T; ++t) {
+        fa[t].q8_one = g_qone_xq + (size_t) t * (N / 32) * 36;
+        fa[t].q8_il_bm = bm; fa[t].q8_il_pm = pm; fa[t].q8_il_dl = dl; fa[t].q8_il_cp = cp;
+    }
+    const bool q = k::fused_gr_read_multi(fa, c.T, c.scratch, (void*) cs, nullptr, 0);
+    if (!q) { std::fprintf(stderr, "qone: the read declined the q8_1 image\n"); std::exit(1); }
 }
 
 // ------------------------------------------------------------------------------------------------ variant kernels
@@ -2171,6 +2190,7 @@ struct Variant {
 };
 const Variant kVariants[] = {
     {"ref", read_ref, "fused_gr_read_multi (production)"},
+    {"qone", read_qone, "production + the one-launch read writes the q8_1 image and its interleaved copy"},
     {"v1", read_v1, "two kernels: down with cp.async weights, up with hoisted loads (no gain: 8.4 + 9.6 us)"},
     {"v1p", read_v1p, "v1 + the down kernel L2-prefetches the up weights at its start (slower)"},
     {"v1q", read_v1q, "v1 + L2 prefetch of the up weights after the down weights landed (no gain)"},
@@ -2215,6 +2235,7 @@ struct Opts {
     std::string variant = "ref", save, check;
     int T = 2, warmup = 30, replays = 200, runs = 3, spacer_mib = 0;
     bool q8_inject = false;
+    bool q8one_check = false;
     uint64_t seed = 20240611;
     bool timing = true;
     int trace = -1;
@@ -2415,6 +2436,7 @@ int main(int argc, char** argv) {
         else if (a == "--spacer") o.spacer_mib = std::atoi(next());
         else if (a == "--no-timing") o.timing = false;
         else if (a == "--q8-inject") o.q8_inject = true;
+        else if (a == "--q8one-check") o.q8one_check = true;
         else if (a == "--trace") o.trace = std::atoi(next());
         else if (a == "--list") { for (const auto& v : kVariants) std::printf("%-10s %s\n", v.name, v.what); return 0; }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 1; }
@@ -2445,6 +2467,34 @@ int main(int argc, char** argv) {
                 2.0 * (2.0 * LR * D / 32 * Q8B + HC * D * 2.0 + D * 4.0) / (1 << 20), var->name, var->what);
 
 
+    {   // perf-3090: the q8_1 image / interleaved copy buffers of the qone variant
+        g_qone_xq = (uint8_t*) dmalloc((size_t) c.T * (N / 32) * 36);
+        g_qone_il = (uint8_t*) dmalloc(k::native_q8_1_il_bytes(N, c.T < 2 ? 2 : c.T) + 64);
+    }
+    if (o.q8one_check) {
+        const size_t ilb = k::native_q8_1_il_bytes(N, c.T < 2 ? 2 : c.T), xb = (size_t) c.T * (N / 32) * 36;
+        uint8_t* rx = (uint8_t*) dmalloc(xb);
+        uint8_t* ri = (uint8_t*) dmalloc(ilb + 64);
+        CK(cudaMemcpy(c.R, c.R0, (size_t) c.T * D * 4, cudaMemcpyDeviceToDevice));
+        size_t bad = 0, checked = 0;
+        std::vector<uint8_t> a1(xb), a2(xb), b1(ilb), b2(ilb);
+        for (int r = 0; r < NREADS; ++r) {
+            CK(cudaMemset(g_qone_xq, 0, xb)); CK(cudaMemset(g_qone_il, 0, ilb)); CK(cudaMemset(rx, 0, xb)); CK(cudaMemset(ri, 0, ilb));
+            read_qone(c, r, cs);
+            CK(cudaStreamSynchronize(cs));
+            if (r & 1) continue;
+            if (c.T >= 2) k::native_quantize_q8_1_il(c.mixed + (size_t) r * c.T * N, rx, ri, N, c.T, (void*) cs);
+            else k::native_quantize_q8_1(c.mixed + (size_t) r * c.T * N, rx, N, c.T, (void*) cs);
+            CK(cudaStreamSynchronize(cs));
+            CK(cudaMemcpy(a1.data(), g_qone_xq, xb, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(a2.data(), rx, xb, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(b1.data(), g_qone_il, ilb, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b2.data(), ri, ilb, cudaMemcpyDeviceToHost));
+            ++checked;
+            if (a1 != a2) { ++bad; std::printf("read %d: q8_1 image differs\n", r); }
+            if (c.T >= 2 && b1 != b2) { ++bad; std::printf("read %d: interleaved copy differs\n", r); }
+        }
+        std::printf("q8one check (T=%d): %zu mixer-side reads, %zu mismatches -> %s\n", c.T, checked, bad, bad ? "FAIL" : "BITWISE IDENTICAL");
+        return bad ? 1 : 0;
+    }
     if (o.trace >= 0) {   // per-CTA phase times of read `trace`'s two kernels (the variants that stamp; uncaptured, reads 0..trace in order)
         c.trace_read = o.trace;
         c.trace_buf = (unsigned long long*) dmalloc((size_t) 2 * 320 * 8 * 8);

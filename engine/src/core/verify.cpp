@@ -365,6 +365,20 @@ inline bool mk_front2_env() {
     return on;
 }
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+// perf-3090 STRATA_GDN_FUSE (default on, =0 off): a GDN layer's conv + L2 + SiLU and its recurrence + output norm as one launch
+// (gdn_conv_step_norm_multi), for a window that keeps no state itself; bitwise the pair.  STRATA_GDN_QF (default on, =0 off): that launch
+// also writes the out-projection's q8_1 image (what STRATA_QFUSE does for the recurrence, without QFUSE's other changes).
+inline bool g_gdn_split_env() { static const bool on = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v != nullptr && v[0] == '1'; }(); return on; }
+// perf-3090 STRATA_ATTN_TAIL (default on, =0 off): a QSA layer's attention merge, output gate and the out-projection's q8_1 image in one launch
+inline bool g_attn_tail() { static const bool on = [] { const char* v = std::getenv("STRATA_ATTN_TAIL"); return v == nullptr || std::atoi(v) != 0; }(); return on; }
+// perf-3090 STRATA_HC_QONE (opt-in, =1 on; bitwise, mk_hc_bench --q8one-check, but graph time unchanged: 6314 vs 6305 us): the mixer-side hyper-connection read (the one-launch kernel) also writes the mixer input's q8_1 image
+// (and, for a GDN layer, its interleaved copy), so the layer's quantize launch goes away; falls back to the separate quantize where it declines
+inline bool g_hc_qone() { static const bool on = [] { const char* v = std::getenv("STRATA_HC_QONE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+inline bool g_gdn_fuse() { static const bool on = [] { const char* v = std::getenv("STRATA_GDN_FUSE"); return v == nullptr || std::atoi(v) != 0; }(); return on; }
+inline bool g_gdn_qf() { static const bool on = [] { const char* v = std::getenv("STRATA_GDN_QF"); return v == nullptr || std::atoi(v) != 0; }(); return on; }
+// perf-3090 STRATA_QIL_GDN (default on, =0 off): the GDN input's q8_1 blocks and their interleaved copy (read by the staged IlQ5K
+// projections) in one launch, as STRATA_QIL does on Turing, for the GDN layers only (the other quantizations need no copy)
+inline bool g_qil_gdn() { static const bool on = [] { const char* v = std::getenv("STRATA_QIL_GDN"); return v == nullptr || std::atoi(v) != 0; }(); return on; }
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
 
 struct Bump {
@@ -1885,6 +1899,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             pending = false;
         }
+        // STRATA_HC_QONE: the mixer-side read's q8_1 image (and a GDN layer's interleaved copy) written by the read itself
+        const bool hc_qone = g_hc_qone() && qcnt_ == nullptr && !g_megakernel() && !batch_rec_ && tb == 0 && n >= 1 && n <= 4;
+        bool hc_il_req = false;
+        int *hc_il_bm = nullptr, *hc_il_pm = nullptr; float* hc_il_dl = nullptr; int hc_il_cp = 0;
+        if (hc_qone && !is_qsa_layer(g, l) && n >= 2 && g_qil_gdn() && g_mmvq_il()) {
+            const WeightRef* wq_ = v.get("attn_qkv.weight");
+            if (wq_ != nullptr && strata::kernels::native_mmvq_il_supported(wq_->native_type, n, (int) C)) {
+                strata::kernels::native_q8_1_il_export(xil_, (int) N, n, &hc_il_bm, &hc_il_pm, &hc_il_dl, &hc_il_cp);
+                hc_il_req = true;
+            }
+        }
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             strata::dispatch::notef("hc read: weights Q8_0 copies=%ld (0 = bf16 rows), half=%ld, qfuse=%ld", (long) (wd[half]->hc_q8 != nullptr), (long) half, (long) (qcnt_ != nullptr));
             FusedGrArgs fa[kFusedGrWideT];
@@ -1903,6 +1928,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     a.q8_cnt = qcnt_;
                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
+                } else if (hc_qone && half == 0) {   // STRATA_HC_QONE (the one-launch read declines it: then quantize_in runs as before)
+                    a.q8_one = xq_ + (size_t) (t - tb) * (N / 32) * 36;
+                    if (hc_il_req) { a.q8_il_bm = hc_il_bm; a.q8_il_pm = hc_il_pm; a.q8_il_dl = hc_il_dl; a.q8_il_cp = hc_il_cp; }
                 }
             }
             if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return false;   // STRATA_HC_PERSIST=1; q8_mixed is never set there
@@ -1931,13 +1959,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
         bool il_ready = false;   // xil_ holds xq_'s interleaved copy (reset whenever xq_ is rewritten)
+        if (q8_attn && hc_il_req) il_ready = true;   // STRATA_HC_QONE wrote the copy too
         // a projection input's q8_1 blocks and their interleaved copy in one launch (native_quantize_q8_1_il, the same
         // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); STRATA_QIL=0 / 1
         // forces it off / on
-        auto quant_in = [&](const float* x, int n_in) {
+        auto quant_in = [&](const float* x, int n_in, bool force_il = false) {
 #if !defined(STRATA_USE_HIP)
             static const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
-            const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
+            const bool qil = force_il || (qil_env >= 0 ? qil_env != 0 : device_is_sm75());
             if (qil && n >= 2 && n <= 4 && g_mmvq_il()) {
                 strata::kernels::native_quantize_q8_1_il(x, xq_, xil_, n_in, n, cs);
                 il_ready = true;
@@ -1977,6 +2006,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 float* hb = h_L_ + (size_t) gi * MT * C;
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
+                bool gdn_qfused = false;   // STRATA_GDN_FUSE: xq_ already holds the recurrence output's q8_1 image
                 const bool use_mk = g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
                                     next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
                                     tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
@@ -2004,7 +2034,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
-                if (!q8_attn) quant_in(xm, (int) N);
+                if (!q8_attn)   // (STRATA_QIL_GDN: the interleaved copy the staged qkv / gate projections read comes with the blocks)
+                    quant_in(xm, (int) N, g_qil_gdn() && !batch_rec_ && g_mmvq_il() &&
+                                              strata::kernels::native_mmvq_il_supported(wqkv->native_type, n, (int) C));
                 if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
@@ -2035,6 +2067,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
                 if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 stamp(l, 2, grp);
+                // STRATA_GDN_FUSE: the conv runs inside the recurrence's launch below (a window of one group that keeps nothing itself)
+                const bool gdn_fuse = g_gdn_fuse() && !batch_rec_ && !br && !fuse_ab && !self_commit && tb == 0 && te == n &&
+                                      !(g_gdn_split_env()) && strata::kernels::gdn_conv_step_norm_supported((int) C, (int) HK, (int) HV, n);
+                if (gdn_fuse) {
+                } else
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -2105,12 +2142,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                             (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0);
                     }
                 } else
+                if (gdn_fuse) {
+                    gdn_qfused = g_gdn_qf() || g_qfuse();
+                    if (!strata::kernels::gdn_conv_step_norm_multi(state, conv, qkv, (const float*) wc->data, hb, (int) C, gate, beta, z_,
+                                                                   (const float*) wnm->data, EPS, EPS, y_, (int) HK, (int) HV, te,
+                                                                   gdn_qfused ? (void*) xq_ : nullptr, cs)) {
+                        err = "verify: the fused GDN conv + recurrence declined its shape";
+                        return false;
+                    }
+                } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
                 // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
-                if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                if (gdn_qfused) il_ready = false;   // (the fused launch wrote xq_)
+                else if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
                 }
@@ -2146,6 +2193,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     norm_rope_on(data, norm, rows, cols, pos, cs);
                 };
                 float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
+                bool attn_tailed = false;   // STRATA_ATTN_TAIL: attn32_ and xq_ were written by the attention's tail launch
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
                 // window's rows each - row-wise identical arithmetic (STRATA_DEC_BATCH=0: token by token)
                 // STRATA_DF_QB_Q4 (default on since 0.1.45; STRATA_DF_QB_Q4=0 gives the old token-by-token path): a Q4_0 KV cache
@@ -2195,7 +2243,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     else for (int t = tb; t < te; ++t)
                         bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, ns);
                 };
+                // perf-3090 STRATA_SNAP_FUSE (default on): the tail snapshot is taken by the append's own launch (one node fewer in the indexer chain)
+                static const bool snap_env = [] { const char* e = std::getenv("STRATA_SNAP_FUSE"); return e == nullptr || std::atoi(e) != 0; }();
+                const bool snap_fused = snap_env && native_qsa_indexer_enabled() && !batch_rec_ && dec_batch && !g_no_batch_kv && grp == 0 && n >= 1 &&
+                                        (((uintptr_t) (tail_snap_ + (size_t) qi * TS) & 15u) == 0);
                 auto idx_snap = [&](cudaStream_t ns) {
+                    if (snap_fused) return;   // idx_append writes it
                     if (batch_rec_) {   // snapshot each slot's indexer tail before its first proposed row
                         for (int t = tb; t < te && !keep_rows; ++t)
                             if (t == tb || brow_[t] != brow_[t - 1])
@@ -2206,7 +2259,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 auto idx_append = [&](cudaStream_t ns) {
                     if (dec_batch && !g_no_batch_kv && !batch_rec_) {
-                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
+                                                   snap_fused ? tail_snap_ + (size_t) qi * TS : nullptr};
                         native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount,
                                                         n, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                         rope_scaling(), ns);
@@ -2681,6 +2735,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
+                if (g_attn_tail() && !split_attn && qb && !(st.kv_rot || st.kv_hybrid) && strata::kernels::qsa_attn_tail_supported()) {
+                    // STRATA_ATTN_TAIL: chunk pass, then merge + gate + q8_1 image in one launch (the gate and the quantization below are skipped)
+                    strata::kernels::qsa_decode_attn_batch_tail(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_, s,
+                                                                attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n,
+                                                                qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD, (void*) xq_, cs);
+                    attn_tailed = true;
+                } else
                 if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                                           step_ + tb * kStepCount, cap_, s,
                                                           attn_scratch_ + (size_t) tb * attn_scratch_floats_,
@@ -2693,6 +2754,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                if (attn_tailed) {}
+                else
                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
                                               (int) (n * NH), (int) HD, cs);
                 else
@@ -2704,7 +2767,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
                 }
                 stamp(l, 14, grp);
-                quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                if (attn_tailed) il_ready = false;   // (the tail launch wrote xq_)
+                else quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
             }
         } catch (const std::exception& e) {

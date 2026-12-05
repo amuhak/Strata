@@ -51,6 +51,18 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
+/// perf-3090 STRATA_ATTN_TAIL (CUDA, the v2 merge): qsa_decode_attn_batch with its merge pass, native_qsa_gate_apply (out = attn * sigmoid
+/// of the gate half of q_full's rows, [n_q * n_head, 2 * head_dim]) and native_quantize_q8_1 of `out` (rows of n_head * head_dim, written
+/// to xq_out) in one launch; every output bitwise those calls'.  qsa_attn_tail_supported() is false where the v2 merge is not the
+/// engine's choice (and on HIP): the caller then keeps the separate launches.
+bool qsa_attn_tail_supported();
+void qsa_decode_attn_batch_tail(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                                const QsaShapes& s, float* scratch, float* attn, int64_t n_q, const float* q_full, float* out,
+                                void* xq_out, void* stream);
+/// the merge + gate + q8_1 pass alone over partials in `scratch` (the bench)
+void qsa_decode_attn_merge_tail_only(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch, float* attn,
+                                     int64_t n_q, const float* q_full, float* out, void* xq_out, void* stream);
+
 /// Up to this many queries of different slots in one qsa_decode_attn_slots call.
 constexpr int kQsaAttnMaxSlots = 8;
 

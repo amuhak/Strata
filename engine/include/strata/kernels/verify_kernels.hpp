@@ -65,6 +65,13 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+/// STRATA_GDN_FUSE (perf-3090): gdn_conv_l2_multi (history not written, t_begin 0) and gdn_step_norm_multi (n_keep null, all rows
+/// out, state not written) as one launch, bitwise the pair's h / y (and xq_out's q8_1 image, as above).  Returns false, nothing
+/// launched, outside its shapes (n_tok 1..8, channels = 128 * (2 * h_k + h_v), h_v a multiple of h_k).
+bool gdn_conv_step_norm_supported(int channels, int h_k, int h_v, int n_tok);
+bool gdn_conv_step_norm_multi(float* state, const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                              const float* gate, const float* beta, const float* z, const float* gamma, float eps_l2, float eps,
+                              float* y, int h_k, int h_v, int n_tok, void* xq_out, void* stream);
 /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
 /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
 /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as

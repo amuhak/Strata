@@ -221,6 +221,7 @@ struct QsaIndexerBuffers {
     float* dead = nullptr;
     float* pooled = nullptr;
     int32_t* block_pos = nullptr;
+    float* tail_snap = nullptr;   ///< perf-3090 (native_qsa_indexer_append_steps, CUDA): non-null = the append first copies `tail` here (the window's snapshot)
 };
 
 /// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated - `ref/qsa.py` L201-210) and

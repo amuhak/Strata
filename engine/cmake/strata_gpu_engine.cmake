@@ -580,6 +580,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(mk_hc_bench PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
   endif()
 
+  # standalone benchmark of the decode window's dense mat-vecs (GDN Q5_K interleaved, Q8_0 multi-column, the Q6_K head) with bitwise
+  # speed-up variants; it compiles native_mmvq.cu into its own object (the production kernels are file-local), so it needs that
+  # file's flags; built only by name: cmake --build <dir> --target mk_dense_bench
+  if(STRATA_ENABLE_CUDA)
+    add_executable(mk_dense_bench EXCLUDE_FROM_ALL tests/cuda/mk_dense_bench.cu)
+    target_include_directories(mk_dense_bench PRIVATE ${_strata_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda
+                               ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+    set_source_files_properties(tests/cuda/mk_dense_bench.cu PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
+    target_link_libraries(mk_dense_bench PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+  endif()
+
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
   # against llama.cpp by tools/qwen35/; the engine itself does not run the family yet
   add_executable(strata-q36ref src/qwen35/q36ref.cu)

@@ -135,7 +135,8 @@ P* dup(const void* host, size_t bytes) {
 // ------------------------------------------------------------------------------------------------ the reference read
 // What gr_read_group does for one read of the window: r = 2 * layer + half.
 void fill_args(const Ctx& c, int r, k::FusedGrArgs* fa) {
-    const int l = r >> 1, h = r & 1;
+    static const bool hotw = std::getenv("HC_HOTW") != nullptr;   // timing experiment: every read uses layer 0's first read weights (L2-resident, no spacer)
+    const int l = hotw ? 0 : (r >> 1), h = hotw ? 0 : (r & 1);
     const bool apply = r > 0;   // the first read of the window has no pending write
     const HalfW& w = c.w[l][h];
     for (int t = 0; t < c.T; ++t) {

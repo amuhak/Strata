@@ -251,7 +251,7 @@ void layer_impl(Ctx& c, int l, cudaStream_t cs, cudaStream_t sh, const Probe& pr
     if (sk(S_EXPERTS)) {}
     else if (DN_ONLY) {   // native gate/up + SwiGLU + q8_1, then mk_dn_kernel
         void* hq = k::native_expert_grouped_gu(c.lay, pv.ptr, pv.start, pv.counts, pv.dst, pv.tok, cap, cap, c.nat_xq, c.hit_scratch, cs);
-        k::mk_moe_down(hq, T, c.plan, c.plan_cap, c.hit_out, c.lay.down_off, c.lay.d_row, cs);
+        k::mk_moe_down(hq, T, c.plan, c.plan_cap, c.plan_cap, c.hit_out, c.lay.down_off, c.lay.d_row, cs);
     }
     else if (FUSE_E) k::mk_moe_experts(c.nat_xq, T, c.plan, c.plan_cap, c.exp_hq, c.hit_out, c.lay.gu_row, c.lay.up_off, c.lay.down_off, c.lay.d_row, cs);
     else k::native_expert_grouped(c.lay, pv.ptr, pv.start, pv.counts, pv.dst, pv.tok, cap, cap, c.nat_xq, c.hit_scratch, c.hit_out, cs, 0);

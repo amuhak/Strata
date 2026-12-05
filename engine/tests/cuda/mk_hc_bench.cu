@@ -11,6 +11,7 @@
 //   --check <file>      compare this run's outputs with a saved file (bitwise)
 //   --variant <name>    ref (default), others in kVariants (--list)
 //   --T <n>             tokens (default 2)
+//   --q8-inject         the inject rows as Q8_0 (q8_inject; the engine's weights) instead of BF16
 //   --no-timing         outputs only
 //   --trace <read>      per-CTA phase times (SM clock stamps) of that read's kernels, for the variants that stamp
 //   HC_HOTNORM=1 / HC_ABL=n  timing experiments only (shared w_norm; leave work out of v1 kernels)
@@ -93,10 +94,12 @@ struct HalfW {
     const uint8_t* down;      // Q8_0 [LR][D]
     const uint8_t* up;        // Q8_0 [D][LR]
     const uint16_t* inject;   // bf16 [HC][D]
+    const uint8_t* inject_q8; // Q8_0 [HC][D] (--q8-inject: the engine's Q8_0 inject rows)
 };
 
 struct Ctx {
     int T = 2;
+    bool q8_inject = false;
     HalfW w[NL][2];
     float* R0 = nullptr;      // [T][D] the window's starting residual
     float* R = nullptr;       // [T][D] updated in place
@@ -148,7 +151,7 @@ void fill_args(const Ctx& c, int r, k::FusedGrArgs* fa) {
         a.w_inject = w.inject;
         a.q8_down = w.down;
         a.q8_up = w.up;
-        a.q8_inject = nullptr;
+        a.q8_inject = c.q8_inject ? w.inject_q8 : nullptr;
         a.s_down = nullptr;
         a.s_up = nullptr;
         a.eps = EPS;
@@ -2211,6 +2214,7 @@ void spacer(Ctx& c, cudaStream_t cs) {
 struct Opts {
     std::string variant = "ref", save, check;
     int T = 2, warmup = 30, replays = 200, runs = 3, spacer_mib = 0;
+    bool q8_inject = false;
     uint64_t seed = 20240611;
     bool timing = true;
     int trace = -1;
@@ -2218,6 +2222,7 @@ struct Opts {
 
 void build(Ctx& c, const Opts& o) {
     c.T = o.T;
+    c.q8_inject = o.q8_inject;
     std::vector<float> wf;
     std::vector<uint8_t> q8;
     std::vector<uint16_t> hinj((size_t) HC * D);
@@ -2241,6 +2246,13 @@ void build(Ctx& c, const Opts& o) {
             w.up = dup<uint8_t>(q8.data(), q8.size());
             for (auto& v : hinj) v = f2bf(0.02f * r.gauss());
             w.inject = dup<uint16_t>(hinj.data(), hinj.size() * 2);
+            {
+                std::vector<float> fi(hinj.size());
+                for (size_t i = 0; i < fi.size(); ++i) { const uint32_t u = (uint32_t) hinj[i] << 16; std::memcpy(&fi[i], &u, 4); }
+                std::vector<uint8_t> qi(fi.size() / 32 * Q8B);
+                quant_q8_0(fi, qi.data());
+                w.inject_q8 = dup<uint8_t>(qi.data(), qi.size());
+            }
         }
     const int T = c.T;
     Rng r(o.seed ^ 0xabcdefull);
@@ -2402,6 +2414,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed") o.seed = (uint64_t) std::strtoull(next(), nullptr, 10);
         else if (a == "--spacer") o.spacer_mib = std::atoi(next());
         else if (a == "--no-timing") o.timing = false;
+        else if (a == "--q8-inject") o.q8_inject = true;
         else if (a == "--trace") o.trace = std::atoi(next());
         else if (a == "--list") { for (const auto& v : kVariants) std::printf("%-10s %s\n", v.name, v.what); return 0; }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 1; }

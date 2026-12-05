@@ -108,6 +108,7 @@ __global__ void __launch_bounds__(1024, 1) hc_one_kernel(GrOne m, float* __restr
     const bool has_dn = blockIdx.x < NDN;
     const int rg = blockIdx.x % (RG_ + 1), kc = blockIdx.x / (RG_ + 1), c = kc / CPS;
     const bool inj = rg == RG_;
+    const bool inj_bf16 = inj && m.a[0].q8_inject == nullptr;   // else the inject rows are Q8_0 like the down rows
     const bool has_row = has_dn && (inj ? warp < HC : true);
     const int row0 = inj ? warp : rg * 32 + warp;
     const int sub = lane & 7, bl = lane >> 3;
@@ -160,8 +161,8 @@ __global__ void __launch_bounds__(1024, 1) hc_one_kernel(GrOne m, float* __restr
     };
     // 2. weights
     if (has_row) {
-        if (!inj) {
-            const uint8_t* src = m.a[0].q8_down + (size_t) row0 * (D / 32) * Q8B + (size_t) kc * ROWSEG;
+        if (!inj_bf16) {
+            const uint8_t* src = (inj ? m.a[0].q8_inject : m.a[0].q8_down) + (size_t) row0 * (D / 32) * Q8B + (size_t) kc * ROWSEG;
             for (int j = lane; j < ROWSEG / 16; j += 32) cp_async16(wq + (size_t) warp * ROWSEG + j * 16, src + j * 16);
         } else {
             const uint8_t* src = reinterpret_cast<const uint8_t*>(m.a[0].w_inject) + (size_t) warp * D * 2 + (size_t) kc * KC * 2;
@@ -205,12 +206,12 @@ __global__ void __launch_bounds__(1024, 1) hc_one_kernel(GrOne m, float* __restr
         float acc[P];
 #pragma unroll
         for (int k_ = 0; k_ < P; ++k_) acc[k_] = 0.0f;
-        const uint8_t* rowp = wq + (size_t) warp * (inj ? KC * 2 : ROWSEG);
+        const uint8_t* rowp = wq + (size_t) warp * (inj_bf16 ? KC * 2 : ROWSEG);
 #pragma unroll
         for (int s = 0; s < SPB; ++s) {
             const int v = 32 * (4 * s + bl) + 4 * sub;
             float4 w;
-            if (inj) {
+            if (inj_bf16) {
                 const uint2 b = *reinterpret_cast<const uint2*>(rowp + v * 2);
                 w = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xffff0000u),
                                 __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xffff0000u));
@@ -438,8 +439,8 @@ bool fused_gr_read_one(const FusedGrArgs* a, int n_tok, float* xn_scratch, void*
     } else {
         static const bool on = [] { const char* e = std::getenv("STRATA_HC_ONE"); return e == nullptr || e[0] != '0'; }();
         if (!on || n_tok < 1 || n_tok > kMaxT || xn_scratch == nullptr) return false;
-        for (int t = 0; t < n_tok; ++t)   // the case the kernel is built for: BF16 inject rows, Q8_0 down / up, no q8_1 image
-            if (a[t].w_inject == nullptr || a[t].q8_inject != nullptr || a[t].inject_out == nullptr || a[t].q8_down == nullptr || a[t].q8_up == nullptr ||
+        for (int t = 0; t < n_tok; ++t)   // the case the kernel is built for: BF16 or Q8_0 inject rows, Q8_0 down / up, no q8_1 image
+            if ((a[t].w_inject == nullptr && a[t].q8_inject == nullptr) || a[t].inject_out == nullptr || a[t].q8_down == nullptr || a[t].q8_up == nullptr ||
                 a[t].q8_mixed != nullptr)
                 return false;
         static std::mutex mu;

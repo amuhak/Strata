@@ -2960,12 +2960,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
             if (L.n_embd != 2048 || L.n_ff != 512 || L.tail_off != 0 || L.gu_nib ||
-                !strata::kernels::mk_moe_down_supported(n, capx, L.down_off, L.d_row))
+                !strata::kernels::mk_moe_down_supported(n, capx, cap, L.down_off, L.d_row))
                 return 0;
             try {
                 void* hq = native_expert_grouped_gu(L, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap, nat_xq_ + (size_t) tb * (N / 32) * 36,
                                                     hit_scratch_, cs);
-                strata::kernels::mk_moe_down(hq, n, pl, capx, dst_buf, L.down_off, L.d_row, cs);
+                strata::kernels::mk_moe_down(hq, n, pl, capx, cap, dst_buf, L.down_off, L.d_row, cs);
             } catch (const std::exception& e) { err = "verify mk down: " + std::string(e.what()); return -1; }
             return 1;
         };

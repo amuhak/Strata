@@ -374,19 +374,20 @@ size_t mk_moe_experts_hq_bytes(long long plan_cap) {
 #endif
 }
 
-bool mk_moe_down_supported(int n_tok, long long plan_cap, size_t down_off, size_t d_row) {
+bool mk_moe_down_supported(int n_tok, long long plan_cap, long long grid_groups, size_t down_off, size_t d_row) {
 #if !defined(__HIPCC__)
-    return mk_moe_experts_supported(n_tok) && plan_cap >= 1 && plan_cap <= kMaxG && d_row == (size_t) kFF / 256 * sizeof(BlockQ4K) &&
+    return mk_moe_experts_supported(n_tok) && grid_groups >= 1 && grid_groups <= kMaxG && grid_groups <= plan_cap && d_row == (size_t) kFF / 256 * sizeof(BlockQ4K) &&
            down_off == 2 * (size_t) kFF * ((size_t) kN / 256 * sizeof(BlockIQ4XS));
 #else
-    (void) n_tok; (void) plan_cap; (void) down_off; (void) d_row;
+    (void) n_tok; (void) plan_cap; (void) grid_groups; (void) down_off; (void) d_row;
     return false;
 #endif
 }
 
-void mk_moe_down(const void* hq, int n_tok, const int32_t* plan, long long plan_cap, float* out, size_t down_off, size_t d_row, void* stream) {
+void mk_moe_down(const void* hq, int n_tok, const int32_t* plan, long long plan_cap, long long grid_groups, float* out, size_t down_off, size_t d_row,
+                 void* stream) {
 #if !defined(__HIPCC__)
-    if (!mk_moe_down_supported(n_tok, plan_cap, down_off, d_row) || hq == nullptr || plan == nullptr || out == nullptr ||
+    if (!mk_moe_down_supported(n_tok, plan_cap, grid_groups, down_off, d_row) || hq == nullptr || plan == nullptr || out == nullptr ||
         (((uintptr_t) hq | (uintptr_t) out) & 15u) != 0)
         throw std::invalid_argument("mk_moe_down: unsupported geometry / token count / pointers");
     ExpArgs a;
@@ -401,11 +402,11 @@ void mk_moe_down(const void* hq, int n_tok, const int32_t* plan, long long plan_
     a.d_row = d_row;
     a.n_tok = n_tok;
     if constexpr (kGeomOk) {
-        mk_dn_kernel<<<dim3(kDnCh, (unsigned) plan_cap), kDnBS, 0, static_cast<cudaStream_t>(stream)>>>(a);
+        mk_dn_kernel<<<dim3(kDnCh, (unsigned) grid_groups), kDnBS, 0, static_cast<cudaStream_t>(stream)>>>(a);
         check_launch("mk_moe_down");
     }
 #else
-    (void) hq; (void) n_tok; (void) plan; (void) plan_cap; (void) out; (void) down_off; (void) d_row; (void) stream;
+    (void) hq; (void) n_tok; (void) plan; (void) plan_cap; (void) grid_groups; (void) out; (void) down_off; (void) d_row; (void) stream;
     throw std::invalid_argument("mk_moe_down: CUDA only");
 #endif
 }

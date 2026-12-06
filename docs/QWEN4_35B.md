@@ -309,12 +309,7 @@ GemmaRMSNorm, immediately before attention, shape [tokens, 2048] - vLLM captures
 the verifier's `mixed` buffer of layer `target + 1` and shifts the layer split's per-stage share and slot0 with it.
 The Metal engine refuses the flag (its window writes output taps only).
 
-**What still blocks the Qwen4 drafter in Strata's engine (not fixed here):** `Dflash2Drafter::load` refuses the
-pack's geometry outright - `NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || N_ != 2560` - and that is not a
-conservative check: the attention kernel is written for 8 K/V heads x 4 query heads (32 queries) and the ring log's
-activation row is 2560 bytes.  The Qwen4 pack is 16 heads / 2 K/V heads / hidden 2048.  Running it needs a second
-kernel instantiation (64 queries per K/V head, a 2048-byte log row), a port, not a flag.  So a Qwen4 config now
-reaches the engine with the right flags and fails there with the engine's own message until that port lands.
+**The Qwen4 drafter geometry (16 query heads over 2 K/V heads, hidden 2048) runs in the engine** (branch df2-qwen4): the sm_80+ tensor-core attention is a second instantiation (64 queries a K/V head, 64-key chunks), and the ring log row, the convolution kernel projection row and the attention partials follow the pack's hidden size. The Flash-Next instantiation is unchanged (byte-identical attention output on 7 contexts).  CUDA sm_80+ only: HIP and older cards refuse the pack at load.  Measured on one RTX 3090 (24 GB, Windows, sm_86, 1500 MHz), Qwen4-35B-A3B IQ4_XS, `"drafting": "dflash2"` with the Q8_0 pack and `"tap": "block-input"`, `--spec 8`, against the MTP layer (`--spec 2`), decode tok/s over 4 to 12 requests of 512 tokens each: prose 193 vs 229, code 318 vs 259, JSON list 303 vs 264, 21K-token prompt 4606 vs 4572 tok/s.  DFlash2 gives up the MTP layer (1957 MiB) for 605 MiB, so the expert cache is 9667 slots instead of 8905.  Its greedy output is not token-identical to the MTP's (1 of 6 detcheck prompts at 300 tokens; the MTP at `--spec 8` already differs from its `--spec 2` on 1 of 6), a window-shape effect of the verifier that has not been isolated.
 
 **The vLLM Qwen4 notes that do not apply to Strata:** the draft K/V is already a fixed ring (`kRing` 2064 slots per
 layer, ~84 MB total, independent of the context; the "1520 MiB of draft head and buffers" in the old log is the

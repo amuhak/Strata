@@ -275,6 +275,20 @@ std::vector<std::string> apply_gdn_defaults_cuda(bool linux_cuda) {
     return set;
 }
 
+std::vector<std::pair<std::string, std::string>> select_default_env_sm86() {
+    return {{"STRATA_SELECT_TWO_PASS", "1"}, {"STRATA_SELECT_TWO_PASS_MIN", "12288"}, {"STRATA_TOPK_ACTIVE_ANY", "1"}};
+}
+
+std::vector<std::string> apply_select_defaults_sm86() {
+    std::vector<std::string> set;
+    for (const auto& kv : select_default_env_sm86()) {
+        if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, =0 included
+        set_default(kv);
+        set.push_back(kv.first);
+    }
+    return set;
+}
+
 std::vector<std::pair<std::string, std::string>> gdn_chunked_default_env(bool linux_host, bool all_gfx12) {
     if (!linux_host || !all_gfx12) return {};
     return {{"STRATA_GDN_CHUNKED", "1"}};

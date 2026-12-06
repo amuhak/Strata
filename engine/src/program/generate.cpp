@@ -4595,7 +4595,11 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
                 // Windows CUDA sm_86: the tensor-core GDN prompt scan + one-pass conv (STRATA_GDN_TC=1, STRATA_GDN_CONVL2=2), the Linux CUDA
                 // default; RTX 3090 @1500 MHz, 24.7K prompt +4%.  A value the user set is kept (=0 turns each off).
-                if (m0 == 8 && n0 == 6) strata::core::apply_gdn_defaults_cuda(true);
+                if (m0 == 8 && n0 == 6) {
+                    strata::core::apply_gdn_defaults_cuda(true);
+                    // the same selected cells with less select time on long prompts (arch_defaults.hpp), 99K prompt -1.8%
+                    strata::core::apply_select_defaults_sm86();
+                }
 #endif
             } else if (nd > 1) {
                 // #6423: mixed-arch multi-GPU split (e.g. RTX 5090 sm_120 + RTX 3090 sm_86): apply_nv_defaults was

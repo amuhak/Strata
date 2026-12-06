@@ -140,6 +140,13 @@ std::vector<std::string> apply_parallel_defaults_cuda(bool linux_cuda, int batch
 std::vector<std::pair<std::string, std::string>> gdn_default_env_cuda(bool linux_cuda);
 std::vector<std::string> apply_gdn_defaults_cuda(bool linux_cuda);
 
+/// The prompt path's QSA block selection for long prompts, on an RTX 3090 (sm_86, Windows; the caller decides where it applies), the SAME cells as
+/// without: STRATA_SELECT_TWO_PASS=1 with STRATA_SELECT_TWO_PASS_MIN=12288 (blocks, 49K cells: the single-pass TF32 scorer plus an exact 3xTF32 rescore
+/// of the blocks near the cut-off; slower below that length) and STRATA_TOPK_ACTIVE_ANY=1 (the top-k sized by the call's active blocks, register keys
+/// instead of the 1,024-thread wide kernel).  99K prompt: GPU timeline -1.8% (select -17%); a 24.7K prompt is unchanged.  A value the user set is kept.
+std::vector<std::pair<std::string, std::string>> select_default_env_sm86();
+std::vector<std::string> apply_select_defaults_sm86();
+
 /// gfx12 (RDNA4, R9700 / RX 9000) on Linux, when EVERY visible card is gfx12 (the same rule as serve/server.py's GDN_STACK_GFX12): the chunked GDN scan
 /// from the first 64-token chunk instead of from 30,000 tokens (owner yes 2026-11-07).  R9700: +3.5% prompt speed at 4K, +5.5% at 16K, first-token KL mean
 /// 0.0025, 61-task suite 55 vs 56.  STRATA_GDN_CHUNKED=0 turns it off; a value the user set is kept.  Empty elsewhere.  Silent: the engine's own

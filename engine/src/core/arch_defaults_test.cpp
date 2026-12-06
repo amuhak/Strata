@@ -78,6 +78,14 @@ int main() {
         unset("STRATA_GDN_TC"); unset("STRATA_GDN_CONVL2");
         CHECK(apply_gdn_defaults_cuda(false).empty() && std::getenv("STRATA_GDN_TC") == nullptr);
     }
+    // the exact QSA select defaults of sm_86
+    CHECK(select_default_env_sm86().size() == 3);
+    {
+        unset("STRATA_SELECT_TWO_PASS"); unset("STRATA_SELECT_TWO_PASS_MIN"); put("STRATA_TOPK_ACTIVE_ANY", "0");
+        CHECK(apply_select_defaults_sm86().size() == 2);
+        CHECK(std::string(std::getenv("STRATA_SELECT_TWO_PASS")) == "1" && std::string(std::getenv("STRATA_TOPK_ACTIVE_ANY")) == "0");
+        unset("STRATA_SELECT_TWO_PASS"); unset("STRATA_SELECT_TWO_PASS_MIN"); unset("STRATA_TOPK_ACTIVE_ANY");
+    }
     // the chunked GDN scan: Linux, every card gfx12
     CHECK(gdn_chunked_default_env(true, true).size() == 1);
     CHECK(gdn_chunked_default_env(true, false).empty());

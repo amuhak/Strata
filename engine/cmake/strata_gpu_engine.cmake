@@ -551,6 +551,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(dflash2_attn_bench EXCLUDE_FROM_ALL src/core/dflash2_attn_bench.cpp)
   target_include_directories(dflash2_attn_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(dflash2_attn_g_test EXCLUDE_FROM_ALL src/core/dflash2_attn_g_test.cpp)   # the 2 K/V x 8 query head attention (Qwen4 drafter) against the 8 x 4 one
+  target_include_directories(dflash2_attn_g_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(dflash2_attn_g_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
   add_executable(strata src/program/generate.cpp)
   strata_utf8_manifest(strata)

@@ -276,15 +276,16 @@ static_assert(sizeof(SharedCopyArgs) <= 2048, "sm_86 4KB kernel param limit");
 __global__ void __launch_bounds__(RT) resolve_shared_kernel(SharedResolveArgs a, const int32_t* __restrict__ ids,
                                                             const int32_t* __restrict__ steps, int cap,
                                                             int page_size) {
-    __shared__ int s_nmiss, s_lookups, s_cut;
+    __shared__ int s_nmiss, s_overflow, s_lookups, s_cut;
     __shared__ int warp_sums[32];
     const SharedKvStreamMap m = a.map;
     const int epoch = m.ctl[0] + 1;
-    if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
+    if (threadIdx.x == 0) { s_nmiss = 0; s_overflow = 0; s_lookups = 0; }
     __syncthreads();
 
     // 1. Walk all query rows across all active owner groups: stamp hits with this epoch, claim misses once (-1 -> -2).
     int lookups = 0;
+    const int n_slots_i = (int) m.n_slots;
     for (int g = 0; g < a.ng; ++g) {
         const int ow = a.owner[g];
         int32_t* pt = m.page_tables[ow];
@@ -302,8 +303,14 @@ __global__ void __launch_bounds__(RT) resolve_shared_kernel(SharedResolveArgs a,
                     m.slot_ref[sl] = 1;
                 } else if (sl == -1 && atomicCAS(&pt[b], -1, -2) == -1) {
                     const int idx = atomicAdd(&s_nmiss, 1);
-                    m.miss_owner[idx] = ow;
-                    m.miss_block[idx] = b;
+                    if (idx < n_slots_i) {
+                        m.miss_owner[idx] = ow;
+                        m.miss_block[idx] = b;
+                    } else {
+                        // Overflow guard: never write past miss_owner/miss_block[n_slots]; restore page_table entry.
+                        pt[b] = -1;
+                        atomicAdd(&s_overflow, 1);
+                    }
                 }
             }
         }
@@ -312,7 +319,8 @@ __global__ void __launch_bounds__(RT) resolve_shared_kernel(SharedResolveArgs a,
     __syncthreads();
 
     // 2. Shared CLOCK sweep over n_slots: never evict any slot stamped with this epoch (pinned by any owner in this window).
-    const int need = s_nmiss, n = (int) m.n_slots;
+    const int need = s_nmiss < n_slots_i ? s_nmiss : n_slots_i;
+    const int n = n_slots_i;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
@@ -357,7 +365,7 @@ __global__ void __launch_bounds__(RT) resolve_shared_kernel(SharedResolveArgs a,
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < need) m.ctl[3] += 1;
+        if (placed < need || s_overflow > 0) m.ctl[3] += 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;
         c[1] += (unsigned long long) s_lookups;

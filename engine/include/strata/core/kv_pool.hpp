@@ -173,6 +173,7 @@ private:
     SlabBundle* alloc_bundle(std::string& err);
     void free_bundle(SlabBundle* b);
     bool upload_owner_slab_tables(int owner, std::string& err, void* stream = nullptr);
+    void recount_usage();
 
     bool init_ = false;
     ModelGeometry g_{};

@@ -4558,18 +4558,11 @@ int main(int argc, char** argv) {
         } else (void) cudaGetLastError();
     }
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-#if !defined(_WIN32)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(_WIN32)
     // Linux CUDA, 2 or more batch slots: the exact parallel-request stack is the engine's own default (QUAL-PAR bit-exact; it was the launcher's
     // PARALLEL_STACK_ENV).  Each switch keeps =0 as its off switch and a value the user set is kept.  Before any engine code reads them.
     strata::core::apply_parallel_defaults_cuda(true, o.batch);
     strata::core::apply_gdn_defaults_cuda(true);   // STRATA_GDN_TC=1, STRATA_GDN_CONVL2=2 (owner yes 2026-11-07; was the launcher's GDN_STACK_CUDA)
-#else
-    if (o.kv_pool && o.batch >= 2) {
-        strata::core::apply_parallel_defaults_cuda(true, o.batch);
-        if (std::getenv("STRATA_BATCH_SIDE_MIXER") == nullptr) _putenv_s("STRATA_BATCH_SIDE_MIXER", "1");
-    }
-#endif
 #endif
     if (!o.prefill_cap_warn.empty() && !o.prefill_cap_warn_skip)
         std::fprintf(stderr, "strata: WARNING --prefill %s: prompt chunks of 8192 tokens or more crashed the engine "
@@ -5211,13 +5204,14 @@ int main(int argc, char** argv) {
     // --lookup-max-t N: lookup windows up to N tokens, the MTP's stay at --spec.  Not given: 12 where the pr-nv2 runs measured it (serve, one GPU, the 8-row
     // build: rewrites and agent edit turns +11..14%, prose and code within noise); --lookup-max-t 0 or STRATA_LOOKUP_MAX_T=0 turns it off.  The wide
     // builds (HIP, 16 rows), a layer split, --batch, DFlash2 and --lookup-chain keep the old windows.
+    const bool lookup_given = o.lookup_max_t >= 0;
     if (o.lookup_max_t < 0) {
         const char* lme = std::getenv("STRATA_LOOKUP_MAX_T");
         const bool env_off = lme != nullptr && lme[0] == '0';
         const bool narrow = strata::kernels::kVerifyMaxT == strata::kernels::kVerifyNarrowT;
         strata::core::LookupDefaultIn ld;
         ld.env_off = env_off, ld.narrow_window = narrow, ld.serve = o.serve, ld.multi_gpu = multi_gpu;
-        ld.layer_split = !o.layer_split.empty(), ld.batch = o.batch > 1 && !o.kv_pool, ld.dflash2 = o.draft == "dflash2";
+        ld.layer_split = !o.layer_split.empty(), ld.batch = o.batch > 1, ld.dflash2 = o.draft == "dflash2";
         ld.lookup_chain = o.lookup_chain > 0, ld.suffix_draft = o.suffix_draft > 0, ld.spec_at_least_2 = o.spec >= 2;
 #if defined(STRATA_GPU_METAL)
         ld.metal_build = true;   // (Metal's windows hold 8 rows and it has no 12-row window: "metal window: window size out of range")
@@ -5751,7 +5745,7 @@ int main(int argc, char** argv) {
         }
         const char* dh_env = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         if (dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack && o.layer_split.empty() &&
-            (o.batch <= 0 || o.kv_pool) && o.peer_device < 0) {
+            o.batch <= 0 && o.peer_device < 0) {
             o.pcie_frac = 0.0;
             o.pcie_frac_auto = false;
             std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1 -> pcie_frac 0.00 "
@@ -7912,10 +7906,44 @@ int main(int argc, char** argv) {
                                                 : strata::kernels::kKvF16;
                 std::string perr;
                 if (!kv_pool_mgr.init(g, pcfg, perr)) {
-                    std::fprintf(stderr, "strata generate: --kv-pool init failed: %s\n", perr.c_str());
-                    return 1;
+                    std::fprintf(stderr, "strata generate: WARNING: --kv-pool init failed (%s); falling back to standard KV\n",
+                                 perr.c_str());
+                } else {
+                    strata::core::kv_pool_set_active(&kv_pool_mgr);
+                    // Activate kv-pool-specific speedups ONLY after the pool is actually live & initialized.
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(_WIN32)
+                    if (o.batch >= 2) {
+                        strata::core::apply_parallel_defaults_cuda(true, o.batch);
+                        if (std::getenv("STRATA_BATCH_SIDE_MIXER") == nullptr)
+                            _putenv_s("STRATA_BATCH_SIDE_MIXER", "1");
+                    }
+#endif
+                    if (!lookup_given && o.batch > 1) {
+                        const char* lme = std::getenv("STRATA_LOOKUP_MAX_T");
+                        const bool env_off = lme != nullptr && lme[0] == '0';
+                        const bool narrow = strata::kernels::kVerifyMaxT == strata::kernels::kVerifyNarrowT;
+                        strata::core::LookupDefaultIn ld;
+                        ld.env_off = env_off, ld.narrow_window = narrow, ld.serve = o.serve, ld.multi_gpu = multi_gpu;
+                        ld.layer_split = !o.layer_split.empty(), ld.batch = false, ld.dflash2 = o.draft == "dflash2";
+                        ld.lookup_chain = o.lookup_chain > 0, ld.suffix_draft = o.suffix_draft > 0, ld.spec_at_least_2 = o.spec >= 2;
+                        o.lookup_max_t = strata::core::default_lookup_max_t(ld);
+                        if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
+                            if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
+                            o.spec = std::max(o.spec, std::min(o.lookup_max_t, strata::kernels::kVerifyLongT));
+                        }
+                    }
+                    if (!pcie_given && o.batch > 0 && native_pack && o.layer_split.empty() && o.peer_device < 0) {
+                        const char* pfd = std::getenv("STRATA_PCIE_FRAC_DEFAULT");
+                        const bool pf_old_now = pfd != nullptr && std::strcmp(pfd, "old") == 0;
+                        const char* dh_env = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+                        if (dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old_now) {
+                            o.pcie_frac = 0.0;
+                            o.pcie_frac_auto = false;
+                            std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1 -> pcie_frac 0.00 "
+                                                 "(on-device VRAM hit planning; pass --pcie-frac or STRATA_VERIFY_DEVICE_HITS=0 to override)\n");
+                        }
+                    }
                 }
-                strata::core::kv_pool_set_active(&kv_pool_mgr);
             }
         }
         // the elastic K/V (--kv-grow, see kvg_ensure): one GPU, the whole K/V in VRAM (no streaming), a profiled cache
@@ -11508,7 +11536,15 @@ int main(int argc, char** argv) {
         const uint64_t extra_mib = strata::core::prefill_loan_ram_mib(
             ((uint64_t) extra_slots * strata::kernels::cpu::expert_layout().max_blob) >> 20, o.resident_cpu_experts);   // #6687: half without pinned experts
         const auto hm = strata::core::sample_host_memory();   // the cgroup / --memory-limit-mib cap counts too
-        const uint64_t avail_mib = hm ? hm->available >> 20 : mem_sample().avail_mib;
+        uint64_t avail_mib = hm ? hm->available >> 20 : mem_sample().avail_mib;
+        if (kv_pool_mgr.initialized()) {
+            // Reserve the pool's uncommitted host KV slab budget so --prefill auto makes the same safe RAM
+            // chunk-ceiling decision as pre-allocated KV streaming (prevents overcommit under 250K prompts).
+            const auto kst = kv_pool_mgr.stats();
+            const uint64_t kv_future_mib = kst.budget_host_bytes > kst.used_host_bytes
+                ? ((kst.budget_host_bytes - kst.used_host_bytes) >> 20) : 0;
+            avail_mib = avail_mib > kv_future_mib ? avail_mib - kv_future_mib : 0;
+        }
         // --resident-experts pins its RAM copy after this point, and that copy also holds the lent slots' experts: what
         // has to fit is every expert the cache does not hold plus the 16384 loan (R9700 IQ3_XXS: 23.35 GiB at 16384)
         uint64_t pin_mib = 0;
@@ -15304,11 +15340,11 @@ int main(int argc, char** argv) {
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
                               : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch"
                               : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
-        const bool no_pcie_ok = (fetch_off == nullptr || (o.kv_pool && std::strcmp(fetch_off, "--batch") == 0)) &&
+        const bool no_pcie_ok = (fetch_off == nullptr || (kv_pool_mgr.initialized() && std::strcmp(fetch_off, "--batch") == 0)) &&
                                 !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on();
         if (no_pcie_ok) {
             ver.set_no_pcie_share(true);
-            if (o.kv_pool && o.batch > 0) ver.set_batch_device_hits(true);
+            if (kv_pool_mgr.initialized() && o.batch > 0) ver.set_batch_device_hits(true);
             if (ver.device_hits_active())
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device%s "
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n",
@@ -17022,6 +17058,8 @@ int main(int argc, char** argv) {
             uint64_t caps = 0;             ///< Verifier::graphs_made() then (a round across a capture is not timed)
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
+            uint64_t admit_seq = 0;        ///< --kv-pool: monotonic admission order (LIFO preemption avoids thrashing)
+            uint64_t last_used_seq = 0;    ///< --kv-pool: monotonic LRU timestamp for idle slot eviction
             int64_t drafts_off = 0, drafts_acc = 0;   ///< --batch-mtp: the proposals its windows checked / kept since the admission (BDONE's drafts=, #5890)
             strata::core::SlotHold hold;   ///< GEN / BGEN hold=N:ID (the server's thinking budget): the slot ends with BDONE "hold" after N emitted tokens unless ID came first
             Clock::time_point t0;
@@ -17163,12 +17201,14 @@ int main(int argc, char** argv) {
             if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
             return true;
         };
-        // --kv-pool helpers: reclaim idle slots, release owners, zero-copy transfer between ss (owner 0) and bslot (owner b+1)
+        // --kv-pool helpers: reclaim idle slots/owner 0 (LRU), release owners, zero-copy transfer between ss (owner 0) and bslot (owner b+1)
+        uint64_t kvpool_seq = 0;
+        uint64_t solo_last_used_seq = 0;
         auto kvpool_release_slot = [&](int b) {
             if (!kv_pool_mgr.initialized() || b < 0 || b >= (int) bs.size()) return;
             BSlot& sl = bs[(size_t) b];
             if (sl.active) return;
-            kv_pool_mgr.release_owner(b + 1);
+            kv_pool_mgr.release_owner(b + 1, main_cs);
             sl.cached = false;
             sl.partial = false;
             sl.ids.clear();
@@ -17176,22 +17216,23 @@ int main(int argc, char** argv) {
         };
         auto kvpool_release_solo = [&]() {
             if (!kv_pool_mgr.initialized()) return;
-            kv_pool_mgr.release_owner(0);
+            kv_pool_mgr.release_owner(0, main_cs);
             live_ok = false;
             live.clear();
             live_imgs.clear();
             checks.clear();
         };
-        auto kvpool_reclaim_one_idle = [&](int exclude_slot) -> bool {
+        auto kvpool_reclaim_one_idle = [&](int exclude_slot, bool can_reclaim_solo) -> bool {
             if (!kv_pool_mgr.initialized()) return false;
             int victim = -1;
-            int64_t best_slabs = 0;
+            uint64_t oldest_seq = UINT64_MAX;
             for (int b = 0; b < (int) bs.size(); ++b) {
                 if (b == exclude_slot || bs[(size_t) b].active) continue;
                 const int64_t s = kv_pool_mgr.host_slabs_mapped(b + 1);
                 const bool has_vmm = kv_pool_mgr.gdn_mapped(b + 1) || kv_pool_mgr.idx_chunks_mapped(b + 1) > 0;
                 if (s > 0 || has_vmm) {
-                    if (victim < 0 || s > best_slabs) { victim = b; best_slabs = s; }
+                    const uint64_t seq = bs[(size_t) b].last_used_seq;
+                    if (victim < 0 || seq < oldest_seq) { victim = b; oldest_seq = seq; }
                 }
             }
             if (victim >= 0) {
@@ -17199,13 +17240,32 @@ int main(int argc, char** argv) {
                 kv_pool_mgr.record_idle_eviction();
                 return true;
             }
+            if (can_reclaim_solo) {
+                const bool solo_has = kv_pool_mgr.host_slabs_mapped(0) > 0 || kv_pool_mgr.gdn_mapped(0) ||
+                                      kv_pool_mgr.idx_chunks_mapped(0) > 0;
+                if (solo_has) {
+                    // Best-effort park solo conversation to unpinned ConversationCache before reclaiming owner 0.
+                    if (conversations.enabled() && live_ok && !live.empty() &&
+                        conversations.wants((int64_t) live.size()) &&
+                        !conversations.holds(live, live_imgs, cvec_cached)) {
+                        try {
+                            (void) park_current(0);
+                        } catch (const std::bad_alloc&) {
+                        }
+                        err.clear();
+                    }
+                    kvpool_release_solo();
+                    kv_pool_mgr.record_idle_eviction();
+                    return true;
+                }
+            }
             return false;
         };
-        auto kvpool_ensure_with_reclaim = [&](int owner, int64_t need_tokens, int protect_slot, std::string& e,
-                                              bool gdn_zero = true) -> bool {
+        auto kvpool_ensure_with_reclaim = [&](int owner, int64_t need_tokens, int protect_slot, bool can_reclaim_solo,
+                                              std::string& e, bool gdn_zero = true) -> bool {
             if (!kv_pool_mgr.initialized()) return true;
             while (!kv_pool_mgr.can_fit(owner, need_tokens)) {
-                if (!kvpool_reclaim_one_idle(protect_slot)) {
+                if (!kvpool_reclaim_one_idle(protect_slot, can_reclaim_solo)) {
                     const auto st = kv_pool_mgr.stats();
                     char buf[192];
                     std::snprintf(buf, sizeof buf, "kvpool full (slabs=%lld/%lld vmm=%lld/%lld need_tokens=%lld)",
@@ -17216,7 +17276,7 @@ int main(int argc, char** argv) {
                     return false;
                 }
             }
-            return kv_pool_mgr.ensure_owner(owner, need_tokens, e, gdn_zero, nullptr);
+            return kv_pool_mgr.ensure_owner(owner, need_tokens, e, gdn_zero, main_cs);
         };
         auto kvpool_copy_small_state = [&](const strata::core::SessionState& from, strata::core::SessionState& to,
                                            const std::vector<int32_t>& ids, std::string& e) -> bool {
@@ -17225,23 +17285,23 @@ int main(int argc, char** argv) {
             const size_t tail_b = (size_t) (qsh.idx_block - 1) * (size_t) g.idx_key_dim * sizeof(float);
             const size_t dead_b = (size_t) g.idx_key_dim * sizeof(float);
             if (from.ple_hist && to.ple_hist &&
-                cudaMemcpyAsync(to.ple_hist, from.ple_hist, ple_b, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                cudaMemcpyAsync(to.ple_hist, from.ple_hist, ple_b, cudaMemcpyDeviceToDevice, main_stream) != cudaSuccess) {
                 e = "kvpool small state copy: ple_hist failed";
                 return false;
             }
             for (int64_t j = 0; j < from.qsa_alloc; ++j) {
                 const auto& a = from.qsa_states[from.qsa_ord0 + j];
                 const auto& b = to.qsa_states[to.qsa_ord0 + j];
-                if (cudaMemcpyAsync(b.idx_tail, a.idx_tail, tail_b, cudaMemcpyDeviceToDevice) != cudaSuccess ||
-                    cudaMemcpyAsync(b.idx_dead, a.idx_dead, dead_b, cudaMemcpyDeviceToDevice) != cudaSuccess ||
-                    cudaMemcpyAsync(b.idx_block_pos, a.idx_block_pos, sizeof(int32_t), cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                if (cudaMemcpyAsync(b.idx_tail, a.idx_tail, tail_b, cudaMemcpyDeviceToDevice, main_stream) != cudaSuccess ||
+                    cudaMemcpyAsync(b.idx_dead, a.idx_dead, dead_b, cudaMemcpyDeviceToDevice, main_stream) != cudaSuccess ||
+                    cudaMemcpyAsync(b.idx_block_pos, a.idx_block_pos, sizeof(int32_t), cudaMemcpyDeviceToDevice, main_stream) != cudaSuccess) {
                     e = "kvpool small state copy: indexer tail/dead failed";
                     return false;
                 }
                 if (!ids.empty()) {
                     const size_t row = ids.size() / (size_t) qsh.idx_block;
                     if (cudaMemcpyAsync(b.idx_pooled + row * (size_t) g.idx_key_dim, a.idx_dead, dead_b,
-                                        cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                                        cudaMemcpyDeviceToDevice, main_stream) != cudaSuccess) {
                         e = "kvpool small state copy: idx_pooled dead row failed";
                         return false;
                     }
@@ -17256,9 +17316,9 @@ int main(int argc, char** argv) {
             const int64_t upto = (int64_t) ids.size();
             if (kv_pool_mgr.initialized() && stages.empty()) {
                 strata::core::SessionState& to = *bslot_ss[0][(size_t) b];
-                if (!kv_pool_mgr.transfer_owner(0, b + 1, std::max<int64_t>(upto, 1), e, nullptr)) return false;
+                if (!kv_pool_mgr.transfer_owner(0, b + 1, std::max<int64_t>(upto, 1), e, main_cs)) return false;
                 if (!kvpool_copy_small_state(ss, to, ids, e)) return false;
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "kvpool copy_to_slot: post sync failed"; return false; }
+                if (cudaStreamSynchronize(main_stream) != cudaSuccess) { e = "kvpool copy_to_slot: post sync failed"; return false; }
                 if (batch_mtp) {
                     const strata::core::OnDevice on_mtp(mtp.device());
                     strata::core::ConversationKv image;
@@ -17331,13 +17391,13 @@ int main(int argc, char** argv) {
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
             if (kv_pool_mgr.initialized() && stages.empty()) {
                 strata::core::SessionState& from = *bslot_ss[0][(size_t) b];
-                if (!kv_pool_mgr.transfer_owner(b + 1, 0, std::max<int64_t>(upto, 1), e, nullptr)) return false;
+                if (!kv_pool_mgr.transfer_owner(b + 1, 0, std::max<int64_t>(upto, 1), e, main_cs)) return false;
                 if (at != nullptr) {
                     if (!strata::core::conversation_checkpoint_restore(*at, ss, g, e)) return false;
                 } else {
                     if (!kvpool_copy_small_state(from, ss, bs[(size_t) b].ids, e)) return false;
                 }
-                if (cudaDeviceSynchronize() != cudaSuccess) { e = "kvpool copy_from_slot: post sync failed"; return false; }
+                if (cudaStreamSynchronize(main_stream) != cudaSuccess) { e = "kvpool copy_from_slot: post sync failed"; return false; }
                 bs[(size_t) b].cached = false;
                 if (batch_mtp) {
                     const strata::core::OnDevice on_mtp(mtp.device());
@@ -17566,7 +17626,10 @@ int main(int argc, char** argv) {
             }
             // --kv-pool: ensure every active slot has mapped slabs & VMM chunks for its next token(s).
             // Fast path: 0 extra slabs & 0 extra VMM chunks (2 integer compares). On budget exhaustion,
-            // reclaim idle slots first, then cleanly preempt a victim active slot (BDONE <v> <prod> preempt).
+            // reclaim idle batch slots & idle owner 0 first, then LIFO-preempt the most recently admitted
+            // active slot (BDONE <v> <prod> preempt) so the oldest request always finishes without thrashing.
+            // If a single slot alone exceeds the entire pool budget, end ONLY that slot (BDONE kvpool_full)
+            // — never exit the engine.
             if (kv_pool_mgr.initialized()) {
                 for (size_t b0 = 0; b0 < bs.size(); ++b0) {
                     if (!bs[b0].active) continue;
@@ -17576,23 +17639,38 @@ int main(int argc, char** argv) {
                     const auto need = kv_pool_mgr.compute_need(b + 1, need_pos);
                     if (need.extra_slabs == 0 && need.extra_vmm_chunks == 0) continue;
                     std::string perr;
-                    while (!kvpool_ensure_with_reclaim(b + 1, need_pos, b, perr, /*gdn_zero=*/false)) {
-                        // Pick victim active slot v != b (prefer fewest produced tokens, tie-break highest slot id).
+                    while (!kvpool_ensure_with_reclaim(b + 1, need_pos, b, /*can_reclaim_solo=*/!in_prompt_read, perr, /*gdn_zero=*/false)) {
+                        // LIFO preemption: pick the most recently admitted active slot (highest admit_seq;
+                        // tie-break highest slot id). Including `b` itself guarantees the oldest running
+                        // request is never ping-ponged by a newer arrival.
                         int victim = -1;
+                        int n_active = 0;
                         for (int u = 0; u < (int) bs.size(); ++u) {
-                            if (u == b || !bs[(size_t) u].active) continue;
-                            if (victim < 0 || bs[(size_t) u].produced < bs[(size_t) victim].produced ||
-                                (bs[(size_t) u].produced == bs[(size_t) victim].produced && u > victim))
+                            if (!bs[(size_t) u].active) continue;
+                            ++n_active;
+                            if (victim < 0 || bs[(size_t) u].admit_seq > bs[(size_t) victim].admit_seq ||
+                                (bs[(size_t) u].admit_seq == bs[(size_t) victim].admit_seq && u > victim))
                                 victim = u;
                         }
-                        if (victim < 0 && in_prompt_read) {
-                            // Only this batch slot is active while owner 0 holds a large prompt read: preempt self cleanly.
-                            victim = b;
-                        }
-                        if (victim < 0) {
-                            std::printf("ERR kv-pool decode grow failed for slot %d: %s\n", b, perr.c_str());
+                        if (n_active <= 1 && !in_prompt_read) {
+                            // Only slot b is active and all idle owners have been reclaimed: slot b alone
+                            // exceeds the pool budget. Fail ONLY slot b cleanly without exiting the engine.
+                            BSlot& vs = bs[b0];
+                            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - vs.t0).count();
+                            const int64_t vprod = vs.produced;
+                            const int64_t vpos = vs.p;
+                            vs.active = false;
+                            vs.stop = false;
+                            vs.cached = false;
+                            vs.partial = false;
+                            vs.ids.clear();
+                            vs.checks.clear();
+                            (void) kv_pool_mgr.release_owner(b + 1, main_cs);
+                            std::fprintf(stderr, "strata kv-pool: slot %d (pos=%lld) exceeded pool budget alone (%s); ending request\n",
+                                         b, (long long) vpos, perr.c_str());
+                            std::printf("BDONE %d %lld kvpool_full %.1f\n", b, (long long) vprod, ms);
                             std::fflush(stdout);
-                            return false;
+                            break;
                         }
                         BSlot& vs = bs[(size_t) victim];
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - vs.t0).count();
@@ -17604,7 +17682,7 @@ int main(int argc, char** argv) {
                         vs.partial = false;
                         vs.ids.clear();
                         vs.checks.clear();
-                        const int64_t freed = kv_pool_mgr.release_owner(victim + 1);
+                        const int64_t freed = kv_pool_mgr.release_owner(victim + 1, main_cs);
                         kv_pool_mgr.record_preemption();
                         std::fprintf(stderr, "strata kv-pool: preempted slot %d (pos=%lld, produced=%lld, freed=%lld slabs) for slot %d (pos=%lld)\n",
                                      victim, (long long) vpos, (long long) vprod, (long long) freed, b, (long long) bs[b0].p);
@@ -17777,6 +17855,7 @@ int main(int argc, char** argv) {
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.last_used_seq = ++kvpool_seq;
                         if (kv_pool_mgr.initialized() && !sl.cached) kvpool_release_slot(b);
                         break;
                     }
@@ -19870,8 +19949,14 @@ int main(int argc, char** argv) {
                             rd_from = resume;
                         }
                 }
-                if (rd_from >= 1 && (int64_t) parked.tokens <= rd_from && n - rd_from <= slot_read_max &&
-                    (rd_ck == nullptr || rd_ck->stage_parts.size() == stages.size())) {
+                bool srd_ok = rd_from >= 1 && (int64_t) parked.tokens <= rd_from && n - rd_from <= slot_read_max &&
+                              (rd_ck == nullptr || rd_ck->stage_parts.size() == stages.size());
+                if (srd_ok && kv_pool_mgr.initialized()) {
+                    std::string srd_err;
+                    srd_ok = kvpool_ensure_with_reclaim(b + 1, std::min<int64_t>(o.max_context, n + 16), b,
+                                                        /*can_reclaim_solo=*/true, srd_err, /*gdn_zero=*/false);
+                }
+                if (srd_ok) {
                     BSlot& sl = bs[(size_t) b];
                     const bool from_ck = rd_ck != nullptr;
                     if (!pmtp_settle()) return 1;   // (what the slots' last windows queued - commits, chains - has run)
@@ -19914,6 +19999,8 @@ int main(int argc, char** argv) {
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
                     sl.active = true;
+                    sl.admit_seq = ++kvpool_seq;
+                    sl.last_used_seq = sl.admit_seq;
                     sl.x = (int32_t) ids[(size_t) rd_from];
                     sl.p = rd_from;
                     sl.max_new = admit_max_new;
@@ -20228,7 +20315,7 @@ int main(int argc, char** argv) {
                 taken.tokens == (int64_t) incoming->live.ids.size() &&
                 !borrow && !keep_branch && !reply_replaced && park_worth && live_ok && !live.empty() &&
                 conversations.wants((int64_t) live.size()) && !conversations.has_reuse_for(live) &&
-                stages.empty() && o.batch == 0 && !kvg.on) {
+                stages.empty() && o.batch == 0 && !kvg.on && !kv_pool_mgr.initialized()) {
                 swap_t0 = Clock::now();
                 struct SwapStage {
                     SwapStage() { strata::core::progress_at("request: parking the previous conversation"); }
@@ -20328,15 +20415,20 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (kv_pool_mgr.initialized()) {
-                // Ensure shared KV/VMM budget can hold this request BEFORE modifying ss or slot_source.
-                // If we are not continuing live (owner 0), release stale owner 0 resources first.
-                if (!from_live) kvpool_release_solo();
-                const int64_t need_tok = std::min<int64_t>(o.max_context, n + 16);
-                // When resuming from slot_source, its slabs & VMM chunks will transfer zero-copy to owner 0,
-                // so compute the net extra needed beyond what slot_source already holds.
-                auto net_fits = [&]() -> bool {
-                    if (slot_source < 0) return kv_pool_mgr.can_fit(0, need_tok);
-                    const auto need0 = kv_pool_mgr.compute_need(0, need_tok);
+                // Ensure shared KV/VMM budget can hold this request (including any parked restore / borrow)
+                // BEFORE modifying ss or slot_source. Keep owner 0 mapped when reusing live or a checkpoint on owner 0.
+                const bool keep_owner0 = (resume > 0 && !incoming && !borrow && slot_source < 0);
+                if (!keep_owner0) kvpool_release_solo();
+                const int64_t base_need = std::min<int64_t>(o.max_context, n + 16);
+                auto compute_need_tok = [&]() -> int64_t {
+                    int64_t t = base_need;
+                    if (incoming) t = std::max<int64_t>(t, std::min<int64_t>(o.max_context, (int64_t) incoming->live.ids.size()));
+                    if (borrow) t = std::max<int64_t>(t, std::min<int64_t>(o.max_context, parked.tokens));
+                    return t;
+                };
+                auto net_fits_for = [&](int64_t tok) -> bool {
+                    if (slot_source < 0) return kv_pool_mgr.can_fit(0, tok);
+                    const auto need0 = kv_pool_mgr.compute_need(0, tok);
                     const int64_t src_slabs = kv_pool_mgr.host_slabs_mapped(slot_source + 1);
                     const int64_t src_vmm = (kv_pool_mgr.gdn_mapped(slot_source + 1) ? kv_pool_mgr.gdn_vmm_chunks() : 0) +
                                             kv_pool_mgr.idx_chunks_mapped(slot_source + 1) * kv_pool_mgr.n_qsa();
@@ -20344,10 +20436,39 @@ int main(int argc, char** argv) {
                     return st.used_slabs + std::max<int64_t>(0, need0.extra_slabs - src_slabs) <= st.budget_slabs &&
                            st.used_vmm_chunks + std::max<int64_t>(0, need0.extra_vmm_chunks - src_vmm) <= st.budget_vmm_chunks;
                 };
-                while (!net_fits()) {
-                    if (!kvpool_reclaim_one_idle(slot_source)) break;
+                int64_t need_tok = compute_need_tok();
+                while (!net_fits_for(need_tok)) {
+                    if (!kvpool_reclaim_one_idle(slot_source, /*can_reclaim_solo=*/false)) break;
                 }
-                if (!net_fits()) {
+                // If an incoming parked conversation or borrowed prefix exceeds current free budget (e.g. a
+                // parked conversation longer than the current prompt), skip the restore cleanly and fall back
+                // to reading from token 0 instead of failing with a fatal restore error.
+                if (!net_fits_for(need_tok) && (incoming || borrow)) {
+                    if (incoming) {
+                        std::fprintf(stderr, "strata kv-pool: skipping parked restore (%zu tokens exceeds free pool budget); reading prompt\n",
+                                     incoming->live.ids.size());
+                        auto retry = std::move(*incoming);
+                        incoming.reset();
+                        (void) conversations.put(std::move(retry));
+                    }
+                    if (borrow) {
+                        std::fprintf(stderr, "strata kv-pool: skipping borrowed prefix (%lld tokens exceeds free pool budget); reading prompt\n",
+                                     (long long) parked.tokens);
+                        borrow = false;
+                    }
+                    resume = 0;
+                    from_live = false;
+                    need_tok = base_need;
+                    while (!net_fits_for(need_tok)) {
+                        if (!kvpool_reclaim_one_idle(slot_source, /*can_reclaim_solo=*/false)) break;
+                    }
+                }
+                if (!net_fits_for(need_tok)) {
+                    if (incoming) {
+                        auto retry = std::move(*incoming);
+                        incoming.reset();
+                        (void) conversations.put(std::move(retry));
+                    }
                     kv_pool_mgr.record_admission_wait();
                     const auto st = kv_pool_mgr.stats();
                     std::printf("ERR %s: kvpool full (slabs=%lld/%lld vmm=%lld/%lld need_tokens=%lld)\n",
@@ -20460,41 +20581,74 @@ int main(int argc, char** argv) {
             if (borrow) {
                 const auto t0 = Clock::now();
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
-                if (donor == nullptr ||
+                std::string perr;
+                const bool pool_ready = !kv_pool_mgr.initialized() ||
+                    kvpool_ensure_with_reclaim(0, std::min<int64_t>(o.max_context, std::max<int64_t>(n + 16, parked.tokens)),
+                                               -1, /*can_reclaim_solo=*/false, perr, /*gdn_zero=*/false);
+                if (!pool_ready || donor == nullptr ||
                     strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
                                                                        use_mtp ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
-                    // validated above and guarded while parking: a failure here is fatal, as for a whole restore
-                    std::printf("ERR restoring a borrowed conversation prefix: %s\n",
-                                err.empty() ? "gone" : err.c_str());
-                    return 1;
+                    if (kv_pool_mgr.initialized()) {
+                        std::fprintf(stderr, "strata kv-pool: borrowed prefix restore failed (%s); falling back to prompt read\n",
+                                     !pool_ready ? perr.c_str() : (err.empty() ? "gone" : err.c_str()));
+                        err.clear();
+                        kvpool_release_solo();
+                        borrow = false;
+                        resume = 0;
+                        from_live = false;
+                    } else {
+                        // validated above and guarded while parking: a failure here is fatal, as for a whole restore
+                        std::printf("ERR restoring a borrowed conversation prefix: %s\n",
+                                    err.empty() ? "gone" : err.c_str());
+                        return 1;
+                    }
+                } else {
+                    // the donor's checkpoints on this prompt's path, copied: the donor keeps its own (the one at
+                    // parked.tokens is mounted below, as for any checkpoint resume)
+                    checks.clear();
+                    for (const ConvCheckpoint& c : donor->checkpoints)
+                        if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
+                    for (const ConvCheckpoint& c : checks)
+                        if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
+                    cvec_cached = donor->cvec;
+                    resume = parked.tokens;
+                    from_live = false;
+                    conversations.count_borrow();
+                    std::fprintf(stderr, "strata serve: conversation cache: borrowed %lld tokens from a parked "
+                                 "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
+                                 (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                 conversations.size(), conversations.bytes(), conversations.borrowed());
                 }
-                // the donor's checkpoints on this prompt's path, copied: the donor keeps its own (the one at
-                // parked.tokens is mounted below, as for any checkpoint resume)
-                checks.clear();
-                for (const ConvCheckpoint& c : donor->checkpoints)
-                    if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
-                for (const ConvCheckpoint& c : checks)
-                    if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
-                cvec_cached = donor->cvec;
-                resume = parked.tokens;
-                from_live = false;
-                conversations.count_borrow();
-                std::fprintf(stderr, "strata serve: conversation cache: borrowed %lld tokens from a parked "
-                             "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
-                             (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                             conversations.size(), conversations.bytes(), conversations.borrowed());
             }
             if (incoming) {
                 const auto t0 = swapped_parked ? swap_t0 : Clock::now();
-                if (!swapped_parked && strata::core::conversation_snapshot_restore(*incoming, ss, g,
+                std::string perr;
+                const bool pool_ready = !kv_pool_mgr.initialized() || swapped_parked ||
+                    kvpool_ensure_with_reclaim(0, std::min<int64_t>(o.max_context,
+                                                                    std::max<int64_t>(n + 16, (int64_t) incoming->live.ids.size())),
+                                               -1, /*can_reclaim_solo=*/false, perr, /*gdn_zero=*/false);
+                bool restored_ok = true;
+                if (!pool_ready || (!swapped_parked && strata::core::conversation_snapshot_restore(*incoming, ss, g,
                         use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
-                    strata::core::ConversationRestore::restored) {
-                    // Already prevalidated above: a failure here is fatal, never
-                    // permission to decode from a partially restored session.
-                    std::printf("ERR restoring parked conversation: %s\n", err.c_str());
-                    return 1;
+                    strata::core::ConversationRestore::restored)) {
+                    if (kv_pool_mgr.initialized()) {
+                        std::fprintf(stderr, "strata kv-pool: parked conversation restore failed (%s); falling back to prompt read\n",
+                                     !pool_ready ? perr.c_str() : err.c_str());
+                        err.clear();
+                        kvpool_release_solo();
+                        incoming.reset();
+                        resume = 0;
+                        from_live = false;
+                        restored_ok = false;
+                    } else {
+                        // Already prevalidated above: a failure here is fatal, never
+                        // permission to decode from a partially restored session.
+                        std::printf("ERR restoring parked conversation: %s\n", err.c_str());
+                        return 1;
+                    }
                 }
+                if (restored_ok) {
                 for (size_t i = 0; i < stages.size(); ++i) {   // the later stages' parts
                     const strata::core::OnDevice on(stages[i]->dev);
                     if (strata::core::conversation_snapshot_restore(incoming->stage_images[i], stages[i]->ss, g,
@@ -20544,6 +20698,7 @@ int main(int argc, char** argv) {
                              (long long) resume, from_live ? "live" : "checkpoint",
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes());
+                }
             }
             if (want_cvec != cvec_cached) {
                 live_ok = false;
@@ -20576,14 +20731,13 @@ int main(int argc, char** argv) {
             if (kv_pool_mgr.initialized()) {
                 std::string perr;
                 const int64_t need_tok = std::min<int64_t>(o.max_context, n + 16);
-                if (!kvpool_ensure_with_reclaim(0, need_tok, -1, perr, /*gdn_zero=*/(resume == 0))) {
+                if (!kvpool_ensure_with_reclaim(0, need_tok, -1, /*can_reclaim_solo=*/false, perr, /*gdn_zero=*/(resume == 0))) {
                     kv_pool_mgr.record_admission_wait();
                     std::printf("ERR %s: %s\n", admit_slot >= 0 ? "BGEN" : "GEN", perr.c_str());
                     std::fflush(stdout);
                     admit_slot = -1;
                     continue;
                 }
-                cudaDeviceSynchronize();
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {
@@ -21246,7 +21400,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
                 // one GPU: equal chunks (equal_cut_rule.hpp), unless their loan would take more slots than today's cut
                 const bool eq_one_gpu = pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
-                                        !o.prefill_head_alias && o.batch <= 1;
+                                        !o.prefill_head_alias && (o.batch <= 1 || (kv_pool_mgr.initialized() && !batch_on() && admit_slot < 0));
                 int64_t want_full = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, eq_one_gpu));
                 // the equal chunk that kEqualMinChunk turned down (equal_cut_rule.hpp declined_equal; 0: none): kept below
                 // when today's cut, handed back for it, cannot be lent but the equal cut can (keep_equal)
@@ -21289,7 +21443,7 @@ int main(int argc, char** argv) {
                 using strata::prefill::Prefill;
                 const int64_t floor_t = Prefill::stream_all_min_tokens();
                 const bool tail_ok = tail_loan_on && pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
-                                     !o.prefill_head_alias && o.batch <= 1;
+                                     !o.prefill_head_alias && (o.batch <= 1 || (kv_pool_mgr.initialized() && !batch_on() && admit_slot < 0));
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
                     if (!p.lent.empty()) {
@@ -22447,6 +22601,8 @@ int main(int argc, char** argv) {
             size_t pen_gen0 = strata::kernels::penalty_window_from(consumed.size(), pen_prompt);
             if (req_pen_from >= 0 && !pen_prompt) pen_gen0 = std::min<size_t>(pen_gen0, (size_t) req_pen_from);   // a continued request: its reply began earlier
             const char* finish = "length";
+            bool kvpool_solo_oom = false;
+            std::string kvpool_solo_oom_err;
             // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
@@ -23658,12 +23814,14 @@ int main(int argc, char** argv) {
                     const auto need = kv_pool_mgr.compute_need(0, need_sol);
                     if (need.extra_slabs > 0 || need.extra_vmm_chunks > 0) {
                         std::string perr;
-                        if (!kvpool_ensure_with_reclaim(0, need_sol, -1, perr, /*gdn_zero=*/false)) {
-                            std::printf("ERR %s\n", perr.c_str());
-                            std::fflush(stdout);
-                            return 1;
+                        if (!kvpool_ensure_with_reclaim(0, need_sol, -1, /*can_reclaim_solo=*/false, perr, /*gdn_zero=*/false)) {
+                            // Never exit the engine when a single solo request exceeds the pool budget;
+                            // fail ONLY this one request cleanly and keep the engine alive.
+                            kvpool_solo_oom = true;
+                            kvpool_solo_oom_err = perr;
+                            finish = "length";
+                            break;
                         }
-                        cudaDeviceSynchronize();
                     }
                 }
                 // the elastic K/V: the window's cells and the drafter's beyond them
@@ -24271,6 +24429,16 @@ int main(int argc, char** argv) {
             if (fol != nullptr && fol_rows > 0)
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
+            if (kvpool_solo_oom) {
+                if (arf_part != nullptr) (void) arf_queue_rest(err);
+                kvpool_release_solo();
+                std::fprintf(stderr, "strata kv-pool: solo request exceeded pool budget (%s); ending request cleanly\n",
+                             kvpool_solo_oom_err.c_str());
+                std::printf("ERR %s\n", kvpool_solo_oom_err.c_str());
+                std::fflush(stdout);
+                admit_slot = -1;
+                continue;
+            }
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",
@@ -24307,6 +24475,8 @@ int main(int argc, char** argv) {
                     sl = BSlot{};
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
+                    sl.admit_seq = ++kvpool_seq;
+                    sl.last_used_seq = sl.admit_seq;
                     sl.x = x;
                     sl.p = p;
                     sl.produced = 1;
@@ -24450,9 +24620,10 @@ int main(int argc, char** argv) {
                         live.clear();
                         live_imgs.clear();
                         checks.clear();
-                    } else if (yielded_at < 0 && (cancelled || o.prompt_cache == 0 || produced_n >= admit_max_new ||
-                                                  std::strcmp(finish, "stop") == 0)) {
+                    } else if (yielded_at < 0 && (cancelled || o.prompt_cache == 0)) {
                         kvpool_release_solo();
+                    } else {
+                        solo_last_used_seq = ++kvpool_seq;
                     }
                 }
                 if (trace && piped && cont) {
@@ -24462,6 +24633,12 @@ int main(int argc, char** argv) {
                 adm_drain_ms = 0.0;
                 std::fflush(stdout);
                 admit_slot = -1;
+            } else if (kv_pool_mgr.initialized()) {
+                if (cancelled || o.prompt_cache == 0) {
+                    kvpool_release_solo();
+                } else {
+                    solo_last_used_seq = ++kvpool_seq;
+                }
             }
             if (drive.routing != nullptr) std::fflush(drive.routing);   // the routing trace survives a crash and is watchable mid-session
             // "12288 of 98179" when cancelled mid-read (#471), the rate from what was read

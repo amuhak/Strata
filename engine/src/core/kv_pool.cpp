@@ -95,6 +95,12 @@ bool KvPoolManager::init(const ModelGeometry& g, const KvPoolConfig& cfg, std::s
     n_pages_ = (cfg_.max_cells + sh_.page_size - 1) / sh_.page_size;
     const int64_t res_cells = std::max<int64_t>(cfg_.kv_resident_cells, qsa_kv_resident_min());
     n_slots_ = (res_cells + sh_.page_size - 1) / sh_.page_size;
+    const int64_t sel_cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, sh_);
+    const int64_t min_row_slots = (sel_cap + sh_.page_size - 1) / sh_.page_size + 2;
+    if (n_slots_ < 1024 || n_slots_ < min_row_slots) {
+        err = "kv-pool: --kv-resident is too small to hold a single query row or resolve block";
+        return false;
+    }
     if (n_slots_ >= n_pages_) {
         err = "kv-pool: --kv-resident must be smaller than --max-context";
         return false;
@@ -427,6 +433,21 @@ bool KvPoolManager::upload_owner_slab_tables(int owner, std::string& err, void* 
     return true;
 }
 
+void KvPoolManager::recount_usage() {
+    int64_t slabs = 0;
+    int64_t vmm = 0;
+    for (const auto& up : owners_) {
+        if (!up) continue;
+        slabs += up->slabs_mapped;
+        if (up->gdn_vmm.mapped()) vmm += gdn_vmm_chunks_;
+        for (const auto& vr : up->idx_vmm) {
+            if (vr) vmm += vr->mapped_count();
+        }
+    }
+    used_slabs_ = slabs;
+    used_vmm_chunks_ = vmm;
+}
+
 bool KvPoolManager::ensure_owner(int owner, int64_t need_tokens, std::string& err, bool gdn_zero, void* stream) {
     if (!init_ || owner < 0 || owner >= cfg_.max_owners) {
         err = "kv-pool: ensure_owner invalid owner";
@@ -445,6 +466,7 @@ bool KvPoolManager::ensure_owner(int owner, int64_t need_tokens, std::string& er
     const bool mapped_gdn_now = n.need_gdn;
 
     auto rollback = [&]() {
+        cudaStreamSynchronize((cudaStream_t) stream);
         // Undo any newly allocated host bundles.
         for (int64_t si = old_slabs; si < O.slabs_mapped; ++si) {
             free_bundle(O.bundles[(size_t) si]);
@@ -455,15 +477,14 @@ bool KvPoolManager::ensure_owner(int owner, int64_t need_tokens, std::string& er
         if (O.slabs_mapped > old_slabs) {
             std::string dummy;
             (void) upload_owner_slab_tables(owner, dummy, stream);
-            used_slabs_ -= (O.slabs_mapped - old_slabs);
+            cudaStreamSynchronize((cudaStream_t) stream);
             O.slabs_mapped = old_slabs;
         }
-        // Undo any newly mapped idx_pooled VMM chunks.
+        // Undo any newly mapped idx_pooled VMM chunks (including any partial layer mappings).
         for (int64_t qi = 0; qi < n_qsa_; ++qi) {
             for (int64_t c = old_idx; c < O.idx_vmm[(size_t) qi]->chunks(); ++c) {
                 if (O.idx_vmm[(size_t) qi]->mapped(c)) {
                     vmm_chunk_free(O.idx_vmm[(size_t) qi]->unmap(c));
-                    --used_vmm_chunks_;
                 }
             }
         }
@@ -471,8 +492,8 @@ bool KvPoolManager::ensure_owner(int owner, int64_t need_tokens, std::string& er
         // Undo newly mapped GDN VMM block.
         if (mapped_gdn_now && O.gdn_vmm.mapped()) {
             vmm_chunk_free(O.gdn_vmm.unmap());
-            used_vmm_chunks_ -= gdn_vmm_chunks_;
         }
+        recount_usage();
     };
 
     // 1. Map GDN state VMM block if needed.
@@ -521,6 +542,14 @@ bool KvPoolManager::ensure_owner(int owner, int64_t need_tokens, std::string& er
             rollback();
             return false;
         }
+    }
+    // Synchronize the setup stream so non-blocking engine/verifier/prefill streams observe
+    // zeroed VMM chunks and updated device slab tables before launching graph/kernel work.
+    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "kv-pool: ensure_owner stream synchronize failed";
+        rollback();
+        return false;
     }
     O.resident_dirty = true;
     return true;
@@ -595,12 +624,42 @@ bool KvPoolManager::transfer_owner(int from_owner, int to_owner, int64_t keep_to
     const int64_t keep_idx = std::min<int64_t>(
         F.idx_chunks, (int64_t) (((uint64_t) idx_rows * (uint64_t) sh_.idx_dim * sizeof(float) + vmm_gran_ - 1) / vmm_gran_));
 
+    auto fail_cleanup = [&]() {
+        // On any partial transfer failure, release all VMM chunks & slabs from both owners and recount ground truth
+        // so zero physical VMM handles or pinned slabs can ever leak.
+        for (int ow : {from_owner, to_owner}) {
+            OwnerState& O = *owners_[(size_t) ow];
+            for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+                strata::kernels::kv_stream_shared_invalidate_owner(layers_[(size_t) qi].map, ow, stream);
+            }
+            O.resident_dirty = false;
+        }
+        cudaStreamSynchronize((cudaStream_t) stream);
+        for (int ow : {from_owner, to_owner}) {
+            OwnerState& O = *owners_[(size_t) ow];
+            for (SlabBundle*& b : O.bundles) {
+                if (b != nullptr) { free_bundle(b); b = nullptr; }
+            }
+            std::fill(O.h_slab_buf.begin(), O.h_slab_buf.end(), strata::kernels::KvHostSlab{});
+            O.slabs_mapped = 0;
+            for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+                VmmRange& r = *O.idx_vmm[(size_t) qi];
+                for (int64_t c = 0; c < r.chunks(); ++c) {
+                    if (r.mapped(c)) vmm_chunk_free(r.unmap(c));
+                }
+            }
+            O.idx_chunks = 0;
+            if (O.gdn_vmm.mapped()) vmm_chunk_free(O.gdn_vmm.unmap());
+        }
+        recount_usage();
+    };
+
     // 1. Transfer GDN VMM physical handle (zero copy!).
     if (F.gdn_vmm.mapped()) {
         const VmmChunk h = F.gdn_vmm.unmap();
         if (h == 0 || !T.gdn_vmm.map(h)) {
             if (h != 0) vmm_chunk_free(h);
-            used_vmm_chunks_ -= gdn_vmm_chunks_;
+            fail_cleanup();
             err = "kv-pool: transfer_owner failed remapping gdn_state";
             return false;
         }
@@ -619,7 +678,7 @@ bool KvPoolManager::transfer_owner(int from_owner, int to_owner, int64_t keep_to
             }
             if (keep_idx > 0 && !tr.map_existing_run(0, keep_idx, moved.data())) {
                 for (VmmChunk h : moved) vmm_chunk_free(h);
-                used_vmm_chunks_ -= keep_idx;
+                fail_cleanup();
                 err = "kv-pool: transfer_owner failed remapping idx_pooled";
                 return false;
             }
@@ -649,13 +708,22 @@ bool KvPoolManager::transfer_owner(int from_owner, int to_owner, int64_t keep_to
         }
         F.slabs_mapped = 0;
         T.slabs_mapped = keep_slabs;
-        if (!upload_owner_slab_tables(to_owner, err, stream)) return false;
+        if (!upload_owner_slab_tables(to_owner, err, stream)) {
+            fail_cleanup();
+            return false;
+        }
     }
 
     // 4. Transfer shared VRAM resident KV ownership (zero PCIe misses after handoff!).
     for (int64_t qi = 0; qi < n_qsa_; ++qi)
         strata::kernels::kv_stream_shared_transfer_owner(layers_[(size_t) qi].map, from_owner, to_owner, keep_blocks,
                                                          stream);
+    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) {
+        (void) cudaGetLastError();
+        fail_cleanup();
+        err = "kv-pool: transfer_owner stream synchronize failed";
+        return false;
+    }
     F.resident_dirty = false;
     T.resident_dirty = true;
 

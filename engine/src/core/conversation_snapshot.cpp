@@ -678,6 +678,10 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
     // `queued`: the copies are only queued, and a streamed state's refresh waits for them on the device (an event).
+    if (from.kv_pooled || to.kv_pooled) {
+        error = "conversation snapshot: direct K/V copy is not supported on pooled KV states";
+        return false;
+    }
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
@@ -783,6 +787,33 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
     const auto dst = pools(st);
+    if (st.kv_pooled) {
+        auto* mgr = kv_pool_active();
+        if (!mgr) { error = "conversation snapshot: missing active kv-pool"; return false; }
+        if (!mgr->ensure_owner(st.kv_owner, std::max<int64_t>(upto, 1), error)) return false;
+        const int64_t n_blocks = l.cells / l.page_size;
+        auto run_for = [&](size_t i) -> int {
+            if (st.kv_hybrid) return i == 0 ? 0 : (i == 1 ? 2 : (i == 2 ? 1 : -1));
+            return (int) i;
+        };
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t sz = sizes[i];
+            if (sz == 0) continue;
+            std::vector<uint8_t> tmp(sz);
+            if (!src[i]->visit(0, sz, [&](const uint8_t* p, size_t n, size_t at) {
+                    std::memcpy(tmp.data() + at, p, n);
+                    return true;
+                })) return false;
+            if (!mgr->copy_owner_host_kv_in(st.kv_owner, st.kv_layer_idx, n_blocks, run_for(i), tmp.data(), sz)) {
+                error = "conversation snapshot: pooled host KV prefix restore failed";
+                return false;
+            }
+        }
+        if (sizes[4] > 0 && !src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+            })) return false;
+        return refresh_residency(st, g, upto, error);
+    }
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
     std::array<size_t,5> off{};
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }

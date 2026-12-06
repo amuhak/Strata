@@ -2612,30 +2612,95 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     stamp(l, 11, grp);
                     if (shared_pool_ok) {
-                        strata::kernels::kv_stream_resolve_shared(sr_shared, sel_ + (size_t) tb * cap_,
-                                                                  step_ + tb * kStepCount, cap_, s, cs);
-                    } else if (rg.ng > 0) {
-                        strata::kernels::kv_stream_resolve_groups(rg, sel_ + (size_t) tb * cap_,
-                                                                  step_ + tb * kStepCount, cap_, s, cs);
-                    }
-                    stamp(l, 12, grp);
-                    if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
-                        err = "verify: the queries' branch could not join";
-                        return false;
-                    }
-                    for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
-                        const int m = std::min(te - t0, kQsaAttnMaxSlots);
-                        QsaAttnSlotPools px;
-                        for (int i = 0; i < m; ++i) px.p[i] = qsa_attn_pools(slot_ss(t0 + i).qsa_states[qi]);
-                        if (!qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
-                                                   step_ + t0 * kStepCount, cap_, s,
-                                                   attn_scratch_ + (size_t) t0 * attn_scratch_floats_,
-                                                   attn_ + t0 * NH * HD, m, cs))
-                            for (int t = t0; t < t0 + m; ++t)
-                                qsa_decode_attn_batch(qcur_ + t * NH * HD, px.p[t - t0], sel_ + (size_t) t * cap_,
-                                                      step_ + t * kStepCount, cap_, s,
-                                                      attn_scratch_ + (size_t) t * attn_scratch_floats_,
-                                                      attn_ + t * NH * HD, 1, cs);
+                        const int64_t max_blk_per_row = (cap_ + s.page_size - 1) / s.page_size + 2;
+                        const int64_t max_rows_res = std::max<int64_t>(1, sr_shared.map.n_slots / max_blk_per_row);
+                        if (te - tb <= max_rows_res) {
+                            strata::kernels::kv_stream_resolve_shared(sr_shared, sel_ + (size_t) tb * cap_,
+                                                                      step_ + tb * kStepCount, cap_, s, cs);
+                            stamp(l, 12, grp);
+                            if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                                err = "verify: the queries' branch could not join";
+                                return false;
+                            }
+                            for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
+                                const int m = std::min(te - t0, kQsaAttnMaxSlots);
+                                QsaAttnSlotPools px;
+                                for (int i = 0; i < m; ++i) px.p[i] = qsa_attn_pools(slot_ss(t0 + i).qsa_states[qi]);
+                                if (!qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
+                                                           step_ + t0 * kStepCount, cap_, s,
+                                                           attn_scratch_ + (size_t) t0 * attn_scratch_floats_,
+                                                           attn_ + t0 * NH * HD, m, cs))
+                                    for (int t = t0; t < t0 + m; ++t)
+                                        qsa_decode_attn_batch(qcur_ + t * NH * HD, px.p[t - t0], sel_ + (size_t) t * cap_,
+                                                              step_ + t * kStepCount, cap_, s,
+                                                              attn_scratch_ + (size_t) t * attn_scratch_floats_,
+                                                              attn_ + t * NH * HD, 1, cs);
+                            }
+                        } else {
+                            if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                                err = "verify: the queries' branch could not join";
+                                return false;
+                            }
+                            for (int t0 = tb; t0 < te;) {
+                                const int m = (int) std::min<int64_t>(
+                                    te - t0, std::min<int64_t>(max_rows_res, (int64_t) kQsaAttnMaxSlots));
+                                strata::kernels::SharedKvResolve sub{};
+                                sub.map = sr_shared.map;
+                                sub.slots = sr_shared.slots;
+                                sub.fmt = sr_shared.fmt;
+                                sub.ng = 0;
+                                for (int i = 0; i < m; ++i) {
+                                    const int ow = slot_ss(t0 + i).qsa_states[qi].kv_owner;
+                                    if (sub.ng > 0 && sub.owner[sub.ng - 1] == ow) {
+                                        sub.ntok[sub.ng - 1] += 1;
+                                    } else {
+                                        sub.owner[sub.ng] = ow;
+                                        sub.first[sub.ng] = i;
+                                        sub.ntok[sub.ng] = 1;
+                                        ++sub.ng;
+                                    }
+                                }
+                                strata::kernels::kv_stream_resolve_shared(sub, sel_ + (size_t) t0 * cap_,
+                                                                          step_ + t0 * kStepCount, cap_, s, cs);
+                                QsaAttnSlotPools px;
+                                for (int i = 0; i < m; ++i) px.p[i] = qsa_attn_pools(slot_ss(t0 + i).qsa_states[qi]);
+                                if (!qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
+                                                           step_ + t0 * kStepCount, cap_, s,
+                                                           attn_scratch_ + (size_t) t0 * attn_scratch_floats_,
+                                                           attn_ + t0 * NH * HD, m, cs))
+                                    for (int t = t0; t < t0 + m; ++t)
+                                        qsa_decode_attn_batch(qcur_ + t * NH * HD, px.p[t - t0], sel_ + (size_t) t * cap_,
+                                                              step_ + t * kStepCount, cap_, s,
+                                                              attn_scratch_ + (size_t) t * attn_scratch_floats_,
+                                                              attn_ + t * NH * HD, 1, cs);
+                                t0 += m;
+                            }
+                            stamp(l, 12, grp);
+                        }
+                    } else {
+                        if (rg.ng > 0) {
+                            strata::kernels::kv_stream_resolve_groups(rg, sel_ + (size_t) tb * cap_,
+                                                                      step_ + tb * kStepCount, cap_, s, cs);
+                        }
+                        stamp(l, 12, grp);
+                        if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                            err = "verify: the queries' branch could not join";
+                            return false;
+                        }
+                        for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
+                            const int m = std::min(te - t0, kQsaAttnMaxSlots);
+                            QsaAttnSlotPools px;
+                            for (int i = 0; i < m; ++i) px.p[i] = qsa_attn_pools(slot_ss(t0 + i).qsa_states[qi]);
+                            if (!qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
+                                                       step_ + t0 * kStepCount, cap_, s,
+                                                       attn_scratch_ + (size_t) t0 * attn_scratch_floats_,
+                                                       attn_ + t0 * NH * HD, m, cs))
+                                for (int t = t0; t < t0 + m; ++t)
+                                    qsa_decode_attn_batch(qcur_ + t * NH * HD, px.p[t - t0], sel_ + (size_t) t * cap_,
+                                                          step_ + t * kStepCount, cap_, s,
+                                                          attn_scratch_ + (size_t) t * attn_scratch_floats_,
+                                                          attn_ + t * NH * HD, 1, cs);
+                        }
                     }
                 } else
                 if (rows_ok) {
@@ -2763,6 +2828,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 }
                 stamp(l, 11, grp);
+                const int64_t solo_max_blk = (cap_ + s.page_size - 1) / s.page_size + 2;
+                const int64_t solo_max_rows = (st.kv_pooled && st.kv_mode == 1 && st.shared_map != nullptr)
+                    ? std::max<int64_t>(1, st.shared_map->n_slots / solo_max_blk) : (int64_t) n;
+                if (st.kv_pooled && st.kv_mode == 1 && n > solo_max_rows) {
+                    if (qbr) join(0);   // the query, for attention
+                    const QsaAttnPools pools = qsa_attn_pools(st);
+                    for (int t0 = tb; t0 < te; t0 += (int) solo_max_rows) {
+                        const int m = std::min(te - t0, (int) solo_max_rows);
+                        qsa_kv_resolve(st, *g_, sel_ + (size_t) t0 * cap_, step_ + t0 * kStepCount, m, cap_, cs);
+                        qsa_decode_attn_batch(qcur_ + t0 * NH * HD, pools, sel_ + (size_t) t0 * cap_,
+                                              step_ + t0 * kStepCount, cap_, s,
+                                              attn_scratch_ + (size_t) t0 * attn_scratch_floats_,
+                                              attn_ + t0 * NH * HD, m, cs);
+                    }
+                    stamp(l, 12, grp);
+                } else {
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
                 stamp(l, 12, grp);
@@ -2785,6 +2866,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                }
                 }
                 }
                 stamp(l, 13, grp);

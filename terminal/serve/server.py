@@ -34,6 +34,7 @@ if sys.platform == "win32":
 import argparse
 import contextlib
 import collections
+import copy
 import base64
 import hashlib
 import hmac
@@ -895,6 +896,7 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.kv_pool_active = False      # --kv-pool initialized and live inside the engine (READY ... kvpool)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -982,6 +984,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.kv_pool_active = "kvpool" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1091,6 +1094,9 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
+        self.kv_pool = bool(int(self.info.get("kv_pool") or 0))
+        self.kv_pool_preemptions = 0
+        self.kvpool_cv = threading.Condition()
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
@@ -1939,12 +1945,46 @@ class StrataEngine:
                 # #4451: no BDONE in the quarantine from an engine that still runs: the slot is NOT handed on with its
                 # lines still to come - the engine is ended instead (a dead engine's slots are free by being gone)
                 self._end_out_of_step(born, "the engine did not end a stopped batch slot (BSTOP) in time")
+            if confirmed and getattr(self, "kv_pool", False):
+                try:
+                    self._send_for(born, f"BFREE {slot}")
+                except EngineDied:
+                    pass
+                tail = []
             held[slot] = tail[:-1] if stream and tail else []
             with self.slot_cv:
                 busy[slot] = False
                 releasing.discard(slot)
                 self.slot_cv.notify_all()
+            if getattr(self, "kv_pool", False) and hasattr(self, "kvpool_cv"):
+                with self.kvpool_cv:
+                    self.kvpool_cv.notify_all()
         threading.Thread(target=wait, daemon=True).start()
+
+    def _kvpool_notify(self) -> None:
+        if getattr(self, "kv_pool", False) and hasattr(self, "kvpool_cv"):
+            with self.kvpool_cv:
+                self.kvpool_cv.notify_all()
+
+    def _kvpool_release_slot(self, born: int, slot: int | None) -> None:
+        if not getattr(self, "kv_pool", False) or slot is None:
+            return
+        try:
+            self._send_for(born, f"BFREE {slot}")
+        except EngineDied:
+            pass
+        if slot < len(self.slot_held):
+            self.slot_held[slot] = []
+        self._kvpool_notify()
+
+    def _kvpool_release_solo(self, born: int) -> None:
+        if not getattr(self, "kv_pool", False):
+            return
+        try:
+            self._send_for(born, "FREE")
+        except EngineDied:
+            pass
+        self._kvpool_notify()
 
     BGEN_REFUSALS_MAX = 6    # #1994: how often one request tries another slot after the engine refused a BGEN
     SLOT_PARK_S = 2.0        # ... and how long a refused slot stays out of the picks
@@ -2380,6 +2420,10 @@ class StrataEngine:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
                         if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in self.batch_eos_ids):
+                            if cancel.is_set():
+                                self._kvpool_release_solo(born)
+                            else:
+                                self._kvpool_notify()
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
@@ -2510,6 +2554,37 @@ class StrataEngine:
                                 note_progress()
                                 yield None
                     except ValueError as e:
+                        # --kv-pool: if the request alone can NEVER fit in the total pool budget, fail immediately (HTTP 400).
+                        if "kvpool budget exceeded" in str(e):
+                            raise
+                        # --kv-pool: shared KV/VMM budget temporarily full across active slots. Release the slot and
+                        # control lock so active slots can finish/free memory, wait on slot_cv, and retry cleanly.
+                        if self._ctl_erred and "kvpool full" in str(e) and left >= 1 and not cancel.is_set():
+                            btrace("kvpool full; queueing admission:", e)
+                            self.slot_live[slot] = None
+                            self.slot_held[slot] = []
+                            phase = "none"
+                            self._ctl_erred = False
+                            with self.slot_cv:
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.slot_cv.notify_all()
+                            slot = None
+                            if holding:
+                                self.ctl.release()
+                                holding = False
+                            with self.kvpool_cv:
+                                self.kvpool_cv.wait(timeout=0.5)
+                            yield None
+                            if cancel.is_set():
+                                return
+                            deadline = getattr(cancel, "_strata_queue_deadline", None)
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later") from e
+                            holding = yield from self._take_control(cancel, len(prompt))
+                            if not holding:
+                                return
+                            continue
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
                         # for a moment (busy here too), and wait for another one - never a 400 for the conversation.
@@ -2594,7 +2669,41 @@ class StrataEngine:
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                        if f[3:4] == ["kvpool_full"]:
+                            self.slot_held[slot] = []
+                            self._kvpool_notify()
+                            raise ValueError("kvpool full: request exceeded the shared KV pool token budget")
+                        if f[3:4] == ["kvpool_overflow"]:
+                            self.slot_held[slot] = []
+                            self._kvpool_notify()
+                            raise EngineNonFinite("kvpool resident VRAM overflow (attention aborted rather than returning masked blocks)")
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
+                        if (f[3:4] == ["preempt"] and not cancel.is_set() and len(out) < int(max_new)
+                                and not (out and out[-1] in self.batch_eos_ids)):
+                            # --kv-pool decode-time preemption: engine freed this slot's KV/VMM cleanly;
+                            # transparently re-queue and continue from ids + out without losing or corrupting tokens.
+                            self.kv_pool_preemptions = getattr(self, "kv_pool_preemptions", 0) + 1
+                            carry_leg(carry, self.last)
+                            self.slot_held[slot] = []
+                            self.slot_live[slot] = None
+                            self.slot_used[slot] = time.time()
+                            with self.slot_cv:
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.slot_cv.notify_all()
+                            slot, gen0 = None, None
+                            if reused0 is None:
+                                reused0 = (self.last or {}).get("reused")
+                            prompt, left = list(ids) + out, int(max_new) - len(out)
+                            btrace("kvpool preempted; re-queueing continuation")
+                            if holding:
+                                self.ctl.release()
+                                holding = False
+                            with self.kvpool_cv:
+                                self.kvpool_cv.notify_all()
+                                self.kvpool_cv.wait(timeout=0.5)
+                            yield None
+                            break
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.batch_eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
@@ -2613,6 +2722,10 @@ class StrataEngine:
                             solo_again += 1
                             btrace("back to the solo path")
                             break
+                        if cancel.is_set():
+                            self._kvpool_release_slot(born, slot)
+                        else:
+                            self._kvpool_notify()
                         return
         finally:
             # a consumer that left early (or an error): keep the engine and this server in step
@@ -2627,6 +2740,10 @@ class StrataEngine:
                     self._send_for(born, "STOP")
                     if self._drain_control("DONE", born=born, lines_q=lines_q) is None and self.gen == born and self.alive():
                         undrained = "DONE"
+                    elif cancel.is_set():
+                        self._kvpool_release_solo(born)
+                    else:
+                        self._kvpool_notify()
                 elif phase == "admit":
                     if len(out) == adm_from:            # still reading the prompt (no admission token yet): abort the read
                         self._send_for(born, "STOP")
@@ -2692,6 +2809,10 @@ class StrataEngine:
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
+                    if cancel.is_set():
+                        self._kvpool_release_slot(born, slot)
+                    else:
+                        self._kvpool_notify()
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)
@@ -3016,6 +3137,16 @@ class StrataEngine:
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
+            if getattr(self, "kv_pool", False) and self.proc is proc0 and self.proc is not None:
+                if cancel.is_set():
+                    try:
+                        with self.wlock:
+                            if self.proc is proc0 and self.proc is not None:
+                                self.proc.stdin.write("FREE\n")
+                                self.proc.stdin.flush()
+                    except (OSError, ValueError):
+                        pass
+                self._kvpool_notify()
 
     @staticmethod
     def _swallow_trailing_done(lines_q, wait: float = 0.3) -> None:
@@ -3957,12 +4088,39 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             print(f"[strata] drafting: DFlash2 alone ({' '.join(decision.flags[:2])}, --draft-conf {args[args.index('--draft-conf') + 1] if '--draft-conf' in args else '-'})", flush=True)
         if decision.vocab:                                   # log only (a support log shows which draft vocabulary was used and why)
             print(f"[strata] drafting: {decision.vocab}", flush=True)
+    if cfg.get("kv_pool") and "--kv-pool" not in args:
+        args = [*args, "--kv-pool"]
+    if cfg.get("kv_pool_tokens") and "--kv-pool-tokens" not in args:
+        args = [*args, "--kv-pool-tokens", str(int(cfg["kv_pool_tokens"]))]
     # A card that is short of VRAM for this start (a single request on a small card, or "parallel" 2 or more, every request slot a session of its own) gets work moved off
     # the GPU, never a smaller context and never fewer requests (owner, 2026-11-02): a smaller KV window on CUDA, a smaller prompt chunk and reserve on Arc, and the
     # engine sizes the rest; one plain note says it is slower (strata_control/vram_fit.py fit_start).  The person's own values are kept.  Nothing changes without one
     # card's memory, or on a layer split.
     try:
-        args, fit_parallel, fit_note = vram_fit.fit_start(cfg, args, drafting_vram_mib(cfg, backend, archs), backend)
+        if _kv_pool_will_activate(cfg, args, backend):
+            # Pooled KV shares ONE resident VRAM window across all parallel slots; size VRAM fit as 1 slot
+            # so small cards still downsize --kv-resident while keeping parallel > 1 intact.
+            fit_cfg = {**cfg, "parallel": 1}
+            fit_in = []
+            skip_next = False
+            for a in args:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if a in ("--batch", "--slots", "--parallel"):
+                    skip_next = True
+                    continue
+                fit_in.append(a)
+            fit_args, _, fit_note = vram_fit.fit_start(fit_cfg, fit_in, drafting_vram_mib(fit_cfg, backend, archs), backend)
+            # Re-attach any batch flags that were in args originally (parallel itself comes from cfg["parallel"]).
+            batch_flags = []
+            for i, a in enumerate(args):
+                if a in ("--batch", "--slots", "--parallel") and i + 1 < len(args):
+                    batch_flags.extend([a, args[i + 1]])
+            args = [*fit_args, *batch_flags]
+            fit_parallel = None
+        else:
+            args, fit_parallel, fit_note = vram_fit.fit_start(cfg, args, drafting_vram_mib(cfg, backend, archs), backend)
     except Exception:                                        # noqa: BLE001 - an estimate that fails decides nothing; the engine still refuses what does not fit
         fit_parallel, fit_note = None, ""
     if fit_note and announce:                                # (announce=False builds the arguments without any line)
@@ -9471,6 +9629,46 @@ VISION_ON_DEMAND_AMD_BY_DEFAULT = False
 VISION_NO_RESERVE_BY_DEFAULT = True
 
 
+def _kv_pool_will_activate(cfg: dict, args: list[str], backend: str | None = None) -> bool:
+    """True only when --kv-pool is requested AND all single-GPU CUDA activation preconditions hold."""
+    if backend is None:
+        backend = cfg.get("backend")
+    if backend not in (None, "cuda") or sys.platform == "darwin":
+        return False
+    env = {**os.environ, **(cfg.get("env") or {})}
+    pe = env.get("STRATA_KV_POOL")
+    if pe is not None and str(pe) != "":
+        asked = str(pe) != "0"
+    else:
+        asked = (bool(cfg.get("kv_pool")) or "--kv-pool" in args) and "--no-kv-pool" not in args
+    if not asked:
+        return False
+    if len(gpu_list(cfg)) > 1 or "--layer-split" in args or "--peer-device" in args:
+        return False
+    ge = env.get("STRATA_KV_GROW")
+    if (ge is not None and str(ge) not in ("", "0")) or "--kv-grow" in args:
+        return False
+
+    def _int_arg(flag: str, default: int) -> int:
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 < len(args):
+                try:
+                    return int(args[i + 1])
+                except ValueError:
+                    return default
+        return default
+
+    kv_res = _int_arg("--kv-resident", 0)
+    max_ctx = _int_arg("--max-context", 0)
+    if kv_res <= 0:
+        return False
+    # Match KvPoolManager::init page_size=4 rounding (n_slots >= n_pages fails init and falls back).
+    if max_ctx > 0 and ((max(kv_res, 4096) + 3) // 4) >= ((max_ctx + 3) // 4):
+        return False
+    return True
+
+
 def vision_on_demand_by_default(cfg: dict) -> bool:
     """True when this config's GPU reader should start on demand without the config saying so: a GPU reader (vision.gpu) of the NVIDIA
     kind (or AMD's, with its CPU reader) on one GPU, no batch slots, no --kv-grow, no helper caches, and nothing in the vision section that says otherwise.  Not Intel or a Mac (not measured there), not a reader pinned to another card (vision.cuda_device)."""
@@ -9483,7 +9681,7 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
     if backend not in (None, "cuda", "hip"):
         return False
     args = [str(a) for a in (cfg.get("args") or [])]
-    if len(gpu_list(cfg)) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
+    if len(gpu_list(cfg)) > 1 or (parallel_slots(cfg) and not _kv_pool_will_activate(cfg, args, backend)) or any(a in args for a in _ON_DEMAND_NOT_WITH):
         return False
     name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
     if backend == "hip":       # AMD: the HIP reader, with the CPU reader setup wrote beside it to read when the card has no room
@@ -9943,7 +10141,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
-        cfg = apply_vision_defaults(with_component_engine(cfg))
+        raw_cfg = copy.deepcopy(with_component_engine(cfg))
+        raw_args = [str(x) for x in (raw_cfg.get("args") or [])]
+        expected_kv_pool = _kv_pool_will_activate(raw_cfg, raw_args, raw_cfg.get("backend"))
+        cfg = apply_vision_defaults(copy.deepcopy(raw_cfg))
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
@@ -10036,7 +10237,63 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         elif split:
             engine = start_split(cfg, split, exe, effort_end or [], lazy, offline=a.offline)
         else:
-            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            def _make_non_pooled_cfg() -> dict:
+                fb = copy.deepcopy(raw_cfg)
+                fb["kv_pool"] = False
+                fb_env = dict(fb.get("env") or {})
+                fb_env["STRATA_KV_POOL"] = "0"
+                fb["env"] = fb_env
+                fb["args"] = [x for x in (fb.get("args") or []) if x != "--kv-pool"]
+                if "--no-kv-pool" not in fb["args"]:
+                    fb["args"].append("--no-kv-pool")
+                return apply_vision_defaults(fb)
+
+            def _recreate_vision_if_needed(new_cfg: dict) -> None:
+                nonlocal vision
+                old_el = bool((cfg.get("vision") or {}).get("elastic"))
+                new_el = bool((new_cfg.get("vision") or {}).get("elastic"))
+                if vision is not None and old_el != new_el:
+                    try:
+                        vision.close()
+                    except Exception:
+                        pass
+                    vcfg2 = {k: (os.path.abspath(os.path.join(new_cfg.get("cwd") or ".", v))
+                                 if k in ("exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
+                             for k, v in new_cfg["vision"].items() if not (k == "exe" and engine_component.is_reference(v))}
+                    if engine_component.is_reference(new_cfg["vision"].get("exe")):
+                        vcfg2["exe"] = _component_exe(new_cfg["vision"]["exe"], new_cfg)
+                    pw_cap2 = _configured_pool_workers(new_cfg)
+                    if pw_cap2 is not None and not vcfg2.get("threads"):
+                        vcfg2["threads"] = pw_cap2
+                    env2 = child_env(new_cfg, offline=a.offline)
+                    vision = Vision(vcfg2, log=appendlog.open_append(new_cfg["log"]) if new_cfg.get("log") else None,
+                                    env=vision_env(new_cfg, env2), lazy=lazy)
+
+            try:
+                engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            except Exception:
+                if expected_kv_pool and not lazy:
+                    print("[strata] engine failed to start under --kv-pool sizing; retrying once with standard multi-slot VRAM sizing", flush=True)
+                    fb_cfg = _make_non_pooled_cfg()
+                    _recreate_vision_if_needed(fb_cfg)
+                    cfg = fb_cfg
+                    env = child_env(cfg, offline=a.offline)
+                    configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
+                    engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+                else:
+                    raise
+            if expected_kv_pool and not lazy and not getattr(engine, "kv_pool_active", False):
+                print("[strata] engine fell back from --kv-pool (READY omitted kvpool); restarting once with standard multi-slot VRAM sizing and vision defaults", flush=True)
+                try:
+                    engine.close()
+                except Exception:
+                    pass
+                fb_cfg = _make_non_pooled_cfg()
+                _recreate_vision_if_needed(fb_cfg)
+                cfg = fb_cfg
+                env = child_env(cfg, offline=a.offline)
+                configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
+                engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],

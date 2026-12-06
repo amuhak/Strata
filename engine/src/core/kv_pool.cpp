@@ -170,7 +170,18 @@ bool KvPoolManager::init(const ModelGeometry& g, const KvPoolConfig& cfg, std::s
         budget_vmm_chunks_ = std::max<int64_t>(single_full, idx_chunks_full + std::min<int64_t>(n_batch, 4) * gdn_vmm_chunks_);
     }
 
-    // 1. Allocate ONE shared resident VRAM KV pool + SharedKvStreamMap per QSA layer.
+    // 1. Allocate ONE shared resident VRAM KV pool + SharedKvStreamMap per QSA layer,
+    // plus one tiny zero-copy mapped host overflow flag shared across layers.
+    if (cudaHostAlloc((void**) &h_overflow_, sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+        h_overflow_ == nullptr ||
+        cudaHostGetDevicePointer((void**) &d_overflow_, h_overflow_, 0) != cudaSuccess || d_overflow_ == nullptr) {
+        (void) cudaGetLastError();
+        err = "kv-pool: cudaHostAlloc failed for overflow flag";
+        shutdown();
+        return false;
+    }
+    *h_overflow_ = 0;
+
     layers_.resize((size_t) n_qsa_);
     shared_resident_vram_bytes_ = 0;
     for (int64_t qi = 0; qi < n_qsa_; ++qi) {
@@ -217,6 +228,7 @@ bool KvPoolManager::init(const ModelGeometry& g, const KvPoolConfig& cfg, std::s
         L.map.miss_block = c.take<int32_t>((uint64_t) n_slots_);
         L.map.miss_slot = c.take<int32_t>((uint64_t) n_slots_);
         L.map.ctl = c.take<int32_t>((uint64_t) strata::kernels::kKvCtlInts);
+        L.map.host_overflow = d_overflow_;
         L.map.n_blocks = n_pages_;
         L.map.n_slots = n_slots_;
         L.map.n_owners = cfg_.max_owners;
@@ -290,6 +302,11 @@ void KvPoolManager::shutdown() {
         if (L.vram_buf != nullptr) { cudaFree(L.vram_buf); L.vram_buf = nullptr; }
     }
     layers_.clear();
+    if (h_overflow_ != nullptr) {
+        cudaFreeHost(h_overflow_);
+        h_overflow_ = nullptr;
+        d_overflow_ = nullptr;
+    }
     used_slabs_ = 0;
     used_vmm_chunks_ = 0;
     shared_resident_vram_bytes_ = 0;
@@ -381,6 +398,74 @@ bool KvPoolManager::can_fit(int owner, int64_t need_tokens) const {
     if (!init_) return false;
     const KvPoolNeed n = compute_need(owner, need_tokens);
     return used_slabs_ + n.extra_slabs <= budget_slabs_ && used_vmm_chunks_ + n.extra_vmm_chunks <= budget_vmm_chunks_;
+}
+
+bool KvPoolManager::can_ever_fit(int64_t need_tokens) const {
+    if (!init_) return false;
+    const int64_t toks = std::clamp<int64_t>(need_tokens, 1, cfg_.max_cells);
+    const int64_t t_slabs = std::min<int64_t>(max_slabs_per_owner_, (toks + cfg_.slab_tokens - 1) / cfg_.slab_tokens);
+    const int64_t need_blocks = (toks + sh_.idx_block - 1) / sh_.idx_block;
+    const int64_t rows = std::min<int64_t>(pooled_rows_, need_blocks + 2);
+    const int64_t t_idx = (int64_t) (((uint64_t) rows * (uint64_t) sh_.idx_dim * sizeof(float) + vmm_gran_ - 1) / vmm_gran_);
+    const int64_t t_vmm = (gdn_vmm_bytes_ > 0 ? gdn_vmm_chunks_ : 0) + t_idx * n_qsa_;
+    return t_slabs <= budget_slabs_ && t_vmm <= budget_vmm_chunks_;
+}
+
+bool KvPoolManager::consume_overflow() {
+    if (!init_ || h_overflow_ == nullptr) return false;
+    const int32_t v = *static_cast<volatile int32_t*>(h_overflow_);
+    if (v == 0) return false;
+    *static_cast<volatile int32_t*>(h_overflow_) = 0;
+    return true;
+}
+
+void KvPoolManager::reset_owner_for_reuse(int owner, int64_t keep_tokens, void* stream) {
+    if (!init_ || owner < 0 || owner >= cfg_.max_owners) return;
+    OwnerState& O = *owners_[(size_t) owner];
+    // 1. Invalidate resident VRAM entries for this owner so stale blocks from the old conversation are never hit.
+    if (O.resident_dirty) {
+        for (int64_t qi = 0; qi < n_qsa_; ++qi)
+            strata::kernels::kv_stream_shared_invalidate_owner(layers_[(size_t) qi].map, owner, stream);
+        O.resident_dirty = false;
+    }
+    const int64_t toks = std::clamp<int64_t>(keep_tokens, 1, cfg_.max_cells);
+    const int64_t want_slabs = std::min<int64_t>(max_slabs_per_owner_, (toks + cfg_.slab_tokens - 1) / cfg_.slab_tokens);
+    const int64_t need_blocks = (toks + sh_.idx_block - 1) / sh_.idx_block;
+    const int64_t rows = std::min<int64_t>(pooled_rows_, need_blocks + 2);
+    const int64_t want_idx =
+        (int64_t) (((uint64_t) rows * (uint64_t) sh_.idx_dim * sizeof(float) + vmm_gran_ - 1) / vmm_gran_);
+    const bool trim_slabs = O.slabs_mapped > want_slabs;
+    const bool trim_idx = O.idx_chunks > want_idx;
+    if (!trim_slabs && !trim_idx) {
+        if (O.slabs_mapped > 0 || O.idx_chunks > 0 || O.gdn_vmm.mapped()) O.resident_dirty = true;
+        return;
+    }
+    // Synchronize before freeing excess slabs or unmapping excess VMM chunks.
+    cudaDeviceSynchronize();
+    if (trim_slabs) {
+        for (int64_t si = want_slabs; si < O.slabs_mapped; ++si) {
+            free_bundle(O.bundles[(size_t) si]);
+            O.bundles[(size_t) si] = nullptr;
+            for (int64_t qi = 0; qi < n_qsa_; ++qi)
+                O.h_slab_buf[(size_t) (qi * max_slabs_per_owner_ + si)] = strata::kernels::KvHostSlab{};
+        }
+        used_slabs_ -= (O.slabs_mapped - want_slabs);
+        O.slabs_mapped = want_slabs;
+        std::string dummy;
+        (void) upload_owner_slab_tables(owner, dummy, stream);
+        cudaStreamSynchronize((cudaStream_t) stream);
+    }
+    if (trim_idx) {
+        for (int64_t qi = 0; qi < n_qsa_; ++qi) {
+            VmmRange& r = *O.idx_vmm[(size_t) qi];
+            for (int64_t c = want_idx; c < O.idx_chunks; ++c) {
+                vmm_chunk_free(r.unmap(c));
+            }
+        }
+        used_vmm_chunks_ -= (O.idx_chunks - want_idx) * n_qsa_;
+        O.idx_chunks = want_idx;
+    }
+    if (O.slabs_mapped > 0 || O.idx_chunks > 0 || O.gdn_vmm.mapped()) O.resident_dirty = true;
 }
 
 KvPoolManager::SlabBundle* KvPoolManager::alloc_bundle(std::string& err) {
@@ -654,6 +739,18 @@ bool KvPoolManager::transfer_owner(int from_owner, int to_owner, int64_t keep_to
         recount_usage();
     };
 
+    // Debug/test fault injection (off unless STRATA_DBG_KVPOOL_FAIL_TRANSFER=N is explicitly set).
+    static int dbg_fail_transfer = [] {
+        const char* e = std::getenv("STRATA_DBG_KVPOOL_FAIL_TRANSFER");
+        return e && e[0] ? std::atoi(e) : 0;
+    }();
+    if (dbg_fail_transfer > 0) {
+        --dbg_fail_transfer;
+        fail_cleanup();
+        err = "kv-pool: injected transfer_owner failure (STRATA_DBG_KVPOOL_FAIL_TRANSFER)";
+        return false;
+    }
+
     // 1. Transfer GDN VMM physical handle (zero copy!).
     if (F.gdn_vmm.mapped()) {
         const VmmChunk h = F.gdn_vmm.unmap();
@@ -791,6 +888,30 @@ KvPoolStats KvPoolManager::stats() const {
     s.idle_evictions = idle_evictions_;
     s.admission_waits = admission_waits_;
     return s;
+}
+
+bool KvPoolManager::owner_host_kv_spans(int owner, int qi, int64_t n_blocks, int run_idx, size_t bytes,
+                                        std::vector<HostKvSpan>& out) const {
+    if (!init_ || owner < 0 || owner >= cfg_.max_owners || qi < 0 || qi >= n_qsa_ || run_idx < 0 ||
+        run_idx >= run_count_)
+        return false;
+    const OwnerState& O = *owners_[(size_t) owner];
+    const uint64_t bsz = run_block_bytes_[run_idx];
+    if (bytes > (uint64_t) n_blocks * bsz) return false;
+    size_t done = 0;
+    for (int64_t b = 0; b < n_blocks && done < bytes;) {
+        const int64_t si = b >> slab_shift_;
+        const int64_t lb = b & slab_mask_;
+        if (si >= O.slabs_mapped || !O.bundles[(size_t) si]) return false;
+        const int64_t run = std::min<int64_t>(n_blocks - b, slab_blocks_ - lb);
+        const size_t chunk = std::min<size_t>(bytes - done, (size_t) ((uint64_t) run * bsz));
+        const SlabBundle* sb = O.bundles[(size_t) si];
+        const uintptr_t off = (uintptr_t) (sb->layer_slabs[(size_t) qi].p[run_idx] - sb->dev_base);
+        out.push_back({sb->cpu_base + off + (size_t) ((uint64_t) lb * bsz), chunk});
+        done += chunk;
+        b += run;
+    }
+    return true;
 }
 
 bool KvPoolManager::copy_owner_host_kv_out(int owner, int qi, int64_t n_blocks, int run_idx, uint8_t* dst_host,

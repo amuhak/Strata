@@ -96,6 +96,16 @@ public:
 
     /// True if `owner` can grow to `need_tokens` within current free budget (without evicting others).
     bool can_fit(int owner, int64_t need_tokens) const;
+    /// True if a single request of `need_tokens` could EVER fit in the pool's total budget (ignoring current usage).
+    bool can_ever_fit(int64_t need_tokens) const;
+
+    /// Invalidate `owner`'s resident VRAM entries and trim any excess slabs/idx chunks beyond `keep_tokens`,
+    /// keeping up to `keep_tokens` of already-mapped host slabs and VMM chunks for immediate reuse (avoids
+    /// cudaFreeHost + cudaHostAlloc churn between consecutive uncached requests).
+    void reset_owner_for_reuse(int owner, int64_t keep_tokens, void* stream = nullptr);
+
+    /// Read and clear the zero-copy host overflow flag set by resolve_shared_kernel on any resident-pool overflow.
+    bool consume_overflow();
 
     /// Ensure `owner` has mapped GDN state, mapped idx_pooled chunks, and allocated host KV slabs for `need_tokens`.
     /// Newly mapped idx_pooled chunks are zeroed on `stream`. If `gdn_zero` is true and GDN was newly mapped,
@@ -131,7 +141,13 @@ public:
     void record_idle_eviction() { ++idle_evictions_; }
     void record_admission_wait() { ++admission_waits_; }
 
-    /// Host-side copy helper for conversation snapshots (slabbed host KV <-> flat buffer).
+    struct HostKvSpan {
+        uint8_t* ptr = nullptr;
+        size_t len = 0;
+    };
+    /// Host-side copy helpers for conversation snapshots (slabbed host KV <-> flat buffer / zero-copy spans).
+    bool owner_host_kv_spans(int owner, int qi, int64_t n_blocks, int run_idx, size_t bytes,
+                             std::vector<HostKvSpan>& out) const;
     bool copy_owner_host_kv_out(int owner, int qi, int64_t n_blocks, int run_idx, uint8_t* dst_host, size_t bytes) const;
     bool copy_owner_host_kv_in(int owner, int qi, int64_t n_blocks, int run_idx, const uint8_t* src_host, size_t bytes);
 
@@ -209,6 +225,8 @@ private:
 
     std::vector<SharedLayer> layers_;
     std::vector<std::unique_ptr<OwnerState>> owners_;
+    int32_t* h_overflow_ = nullptr;   ///< pinned mapped host flag (written by resolve_shared_kernel only on overflow)
+    int32_t* d_overflow_ = nullptr;   ///< device alias of h_overflow_
 };
 
 /// Process-global active KV pool (null when --kv-pool is off).

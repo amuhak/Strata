@@ -365,7 +365,10 @@ __global__ void __launch_bounds__(RT) resolve_shared_kernel(SharedResolveArgs a,
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < need || s_overflow > 0) m.ctl[3] += 1;
+        if (placed < need || s_overflow > 0) {
+            m.ctl[3] += 1;
+            if (m.host_overflow != nullptr) *m.host_overflow = 1;
+        }
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;
         c[1] += (unsigned long long) s_lookups;

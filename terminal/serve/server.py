@@ -34,6 +34,7 @@ if sys.platform == "win32":
 import argparse
 import contextlib
 import collections
+import copy
 import base64
 import hashlib
 import hmac
@@ -895,6 +896,7 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.kv_pool_active = False      # --kv-pool initialized and live inside the engine (READY ... kvpool)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -982,6 +984,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.kv_pool_active = "kvpool" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -2551,6 +2554,9 @@ class StrataEngine:
                                 note_progress()
                                 yield None
                     except ValueError as e:
+                        # --kv-pool: if the request alone can NEVER fit in the total pool budget, fail immediately (HTTP 400).
+                        if "kvpool budget exceeded" in str(e):
+                            raise
                         # --kv-pool: shared KV/VMM budget temporarily full across active slots. Release the slot and
                         # control lock so active slots can finish/free memory, wait on slot_cv, and retry cleanly.
                         if self._ctl_erred and "kvpool full" in str(e) and left >= 1 and not cancel.is_set():
@@ -2667,6 +2673,10 @@ class StrataEngine:
                             self.slot_held[slot] = []
                             self._kvpool_notify()
                             raise ValueError("kvpool full: request exceeded the shared KV pool token budget")
+                        if f[3:4] == ["kvpool_overflow"]:
+                            self.slot_held[slot] = []
+                            self._kvpool_notify()
+                            raise EngineNonFinite("kvpool resident VRAM overflow (attention aborted rather than returning masked blocks)")
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
                         if (f[3:4] == ["preempt"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.batch_eos_ids)):
@@ -9653,7 +9663,8 @@ def _kv_pool_will_activate(cfg: dict, args: list[str], backend: str | None = Non
     max_ctx = _int_arg("--max-context", 0)
     if kv_res <= 0:
         return False
-    if max_ctx > 0 and max(kv_res, 4096) >= max_ctx:
+    # Match KvPoolManager::init page_size=4 rounding (n_slots >= n_pages fails init and falls back).
+    if max_ctx > 0 and ((max(kv_res, 4096) + 3) // 4) >= ((max_ctx + 3) // 4):
         return False
     return True
 
@@ -10130,7 +10141,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
-        cfg = apply_vision_defaults(with_component_engine(cfg))
+        raw_cfg = copy.deepcopy(with_component_engine(cfg))
+        raw_args = [str(x) for x in (raw_cfg.get("args") or [])]
+        expected_kv_pool = _kv_pool_will_activate(raw_cfg, raw_args, raw_cfg.get("backend"))
+        cfg = apply_vision_defaults(copy.deepcopy(raw_cfg))
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
@@ -10223,7 +10237,63 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         elif split:
             engine = start_split(cfg, split, exe, effort_end or [], lazy, offline=a.offline)
         else:
-            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            def _make_non_pooled_cfg() -> dict:
+                fb = copy.deepcopy(raw_cfg)
+                fb["kv_pool"] = False
+                fb_env = dict(fb.get("env") or {})
+                fb_env["STRATA_KV_POOL"] = "0"
+                fb["env"] = fb_env
+                fb["args"] = [x for x in (fb.get("args") or []) if x != "--kv-pool"]
+                if "--no-kv-pool" not in fb["args"]:
+                    fb["args"].append("--no-kv-pool")
+                return apply_vision_defaults(fb)
+
+            def _recreate_vision_if_needed(new_cfg: dict) -> None:
+                nonlocal vision
+                old_el = bool((cfg.get("vision") or {}).get("elastic"))
+                new_el = bool((new_cfg.get("vision") or {}).get("elastic"))
+                if vision is not None and old_el != new_el:
+                    try:
+                        vision.close()
+                    except Exception:
+                        pass
+                    vcfg2 = {k: (os.path.abspath(os.path.join(new_cfg.get("cwd") or ".", v))
+                                 if k in ("exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
+                             for k, v in new_cfg["vision"].items() if not (k == "exe" and engine_component.is_reference(v))}
+                    if engine_component.is_reference(new_cfg["vision"].get("exe")):
+                        vcfg2["exe"] = _component_exe(new_cfg["vision"]["exe"], new_cfg)
+                    pw_cap2 = _configured_pool_workers(new_cfg)
+                    if pw_cap2 is not None and not vcfg2.get("threads"):
+                        vcfg2["threads"] = pw_cap2
+                    env2 = child_env(new_cfg, offline=a.offline)
+                    vision = Vision(vcfg2, log=appendlog.open_append(new_cfg["log"]) if new_cfg.get("log") else None,
+                                    env=vision_env(new_cfg, env2), lazy=lazy)
+
+            try:
+                engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            except Exception:
+                if expected_kv_pool and not lazy:
+                    print("[strata] engine failed to start under --kv-pool sizing; retrying once with standard multi-slot VRAM sizing", flush=True)
+                    fb_cfg = _make_non_pooled_cfg()
+                    _recreate_vision_if_needed(fb_cfg)
+                    cfg = fb_cfg
+                    env = child_env(cfg, offline=a.offline)
+                    configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
+                    engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+                else:
+                    raise
+            if expected_kv_pool and not lazy and not getattr(engine, "kv_pool_active", False):
+                print("[strata] engine fell back from --kv-pool (READY omitted kvpool); restarting once with standard multi-slot VRAM sizing and vision defaults", flush=True)
+                try:
+                    engine.close()
+                except Exception:
+                    pass
+                fb_cfg = _make_non_pooled_cfg()
+                _recreate_vision_if_needed(fb_cfg)
+                cfg = fb_cfg
+                env = child_env(cfg, offline=a.offline)
+                configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
+                engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],

@@ -453,23 +453,53 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             return (int) i;
         };
         image.dev_tag = 0;
+        std::vector<HostCopySpan> host_spans;
+        std::vector<KvPoolManager::HostKvSpan> slab_spans;
         for (size_t i = 0; i < 4; ++i) {
-            dst[i]->resize(sizes[i]);
-            if (sizes[i] == 0) continue;
-            std::vector<uint8_t> tmp(sizes[i]);
-            if (!mgr->copy_owner_host_kv_out(st.kv_owner, st.kv_layer_idx, n_blocks, run_for(i), tmp.data(), sizes[i])) {
+            const size_t keep = l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
+            if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+            dst[i]->resize_for_overwrite(sizes[i]);
+            if (sizes[i] <= keep) {
+                if (reused_bytes) *reused_bytes += keep;
+                continue;
+            }
+            slab_spans.clear();
+            if (!mgr->owner_host_kv_spans(st.kv_owner, st.kv_layer_idx, n_blocks, run_for(i), sizes[i], slab_spans)) {
                 error = "conversation snapshot: pooled host KV save failed";
                 return false;
             }
-            if (!dst[i]->visit(0, sizes[i], [&](uint8_t* p, size_t n, size_t at) {
-                    std::memcpy(p, tmp.data() + at, n);
-                    return true;
-                })) return false;
+            // Emit direct slab -> ConversationBuffer copy spans covering [keep, sizes[i]).
+            size_t slab_idx = 0, slab_off = 0, cur = 0;
+            while (cur < keep && slab_idx < slab_spans.size()) {
+                const size_t step = std::min(keep - cur, slab_spans[slab_idx].len - slab_off);
+                cur += step;
+                slab_off += step;
+                if (slab_off == slab_spans[slab_idx].len) { ++slab_idx; slab_off = 0; }
+            }
+            if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t /*at*/) {
+                    size_t done = 0;
+                    while (done < n && slab_idx < slab_spans.size()) {
+                        const size_t step = std::min(n - done, slab_spans[slab_idx].len - slab_off);
+                        host_spans.push_back({p + done, slab_spans[slab_idx].ptr + slab_off, step});
+                        done += step;
+                        slab_off += step;
+                        if (slab_off == slab_spans[slab_idx].len) { ++slab_idx; slab_off = 0; }
+                    }
+                    return done == n;
+                })) {
+                error = "conversation snapshot: pooled host KV span mismatch";
+                return false;
+            }
+            if (reused_bytes) *reused_bytes += keep;
         }
-        dst[4]->resize(sizes[4]);
-        if (sizes[4] > 0 && !dst[4]->visit(0, sizes[4], [&](uint8_t* p, size_t n, size_t at) {
+        if (!host_spans.empty()) parallel_host_memcpy(host_spans);
+        const size_t keep4 = index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0;
+        if (keep4 > dst[4]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+        dst[4]->resize_for_overwrite(sizes[4]);
+        if (sizes[4] > keep4 && !dst[4]->visit(keep4, sizes[4] - keep4, [&](uint8_t* p, size_t n, size_t at) {
                 return transfer(p, static_cast<const uint8_t*>(src[4]) + at, n, error);
             })) return false;
+        if (reused_bytes) *reused_bytes += keep4;
         return true;
     }
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
@@ -723,19 +753,33 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             if (st.kv_hybrid) return i == 0 ? 0 : (i == 1 ? 2 : (i == 2 ? 1 : -1));
             return (int) i;
         };
+        std::vector<HostCopySpan> host_spans;
+        std::vector<KvPoolManager::HostKvSpan> slab_spans;
         for (size_t i = 0; i < 4; ++i) {
             const size_t sz = src[i]->size();
             if (sz == 0) continue;
-            std::vector<uint8_t> tmp(sz);
-            if (!src[i]->visit(0, sz, [&](const uint8_t* p, size_t n, size_t at) {
-                    std::memcpy(tmp.data() + at, p, n);
-                    return true;
-                })) return false;
-            if (!mgr->copy_owner_host_kv_in(st.kv_owner, st.kv_layer_idx, n_blocks, run_for(i), tmp.data(), sz)) {
+            slab_spans.clear();
+            if (!mgr->owner_host_kv_spans(st.kv_owner, st.kv_layer_idx, n_blocks, run_for(i), sz, slab_spans)) {
                 error = "conversation snapshot: pooled host KV restore failed";
                 return false;
             }
+            size_t slab_idx = 0, slab_off = 0;
+            if (!src[i]->visit(0, sz, [&](const uint8_t* p, size_t n, size_t /*at*/) {
+                    size_t done = 0;
+                    while (done < n && slab_idx < slab_spans.size()) {
+                        const size_t step = std::min(n - done, slab_spans[slab_idx].len - slab_off);
+                        host_spans.push_back({slab_spans[slab_idx].ptr + slab_off, p + done, step});
+                        done += step;
+                        slab_off += step;
+                        if (slab_off == slab_spans[slab_idx].len) { ++slab_idx; slab_off = 0; }
+                    }
+                    return done == n;
+                })) {
+                error = "conversation snapshot: pooled host KV restore span mismatch";
+                return false;
+            }
         }
+        if (!host_spans.empty()) parallel_host_memcpy(host_spans);
         if (src[4]->size() > 0 && !src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
@@ -796,19 +840,33 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             if (st.kv_hybrid) return i == 0 ? 0 : (i == 1 ? 2 : (i == 2 ? 1 : -1));
             return (int) i;
         };
+        std::vector<HostCopySpan> host_spans;
+        std::vector<KvPoolManager::HostKvSpan> slab_spans;
         for (size_t i = 0; i < 4; ++i) {
             const size_t sz = sizes[i];
             if (sz == 0) continue;
-            std::vector<uint8_t> tmp(sz);
-            if (!src[i]->visit(0, sz, [&](const uint8_t* p, size_t n, size_t at) {
-                    std::memcpy(tmp.data() + at, p, n);
-                    return true;
-                })) return false;
-            if (!mgr->copy_owner_host_kv_in(st.kv_owner, st.kv_layer_idx, n_blocks, run_for(i), tmp.data(), sz)) {
+            slab_spans.clear();
+            if (!mgr->owner_host_kv_spans(st.kv_owner, st.kv_layer_idx, n_blocks, run_for(i), sz, slab_spans)) {
                 error = "conversation snapshot: pooled host KV prefix restore failed";
                 return false;
             }
+            size_t slab_idx = 0, slab_off = 0;
+            if (!src[i]->visit(0, sz, [&](const uint8_t* p, size_t n, size_t /*at*/) {
+                    size_t done = 0;
+                    while (done < n && slab_idx < slab_spans.size()) {
+                        const size_t step = std::min(n - done, slab_spans[slab_idx].len - slab_off);
+                        host_spans.push_back({slab_spans[slab_idx].ptr + slab_off, p + done, step});
+                        done += step;
+                        slab_off += step;
+                        if (slab_off == slab_spans[slab_idx].len) { ++slab_idx; slab_off = 0; }
+                    }
+                    return done == n;
+                })) {
+                error = "conversation snapshot: pooled host KV prefix restore span mismatch";
+                return false;
+            }
         }
+        if (!host_spans.empty()) parallel_host_memcpy(host_spans);
         if (sizes[4] > 0 && !src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;

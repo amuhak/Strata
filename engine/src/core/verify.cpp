@@ -2295,7 +2295,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 // Precompute batch QSA slot groups & mode flags so selection, resolve, and attention can be batched
                 // across distinct slots (even with kv_mode==1 streamed KV).
-                bool shared_pool_ok = batch_rec_ && te > tb && slot_ss(tb).qsa_states[qi].kv_pooled &&
+                static const bool batch_shared_pool_env = [] {
+                    const char* v = std::getenv("STRATA_BATCH_SHARED_POOL");
+                    return v == nullptr || v[0] != '0';
+                }();
+                bool shared_pool_ok = batch_shared_pool_env && batch_rec_ && te > tb &&
+                                      slot_ss(tb).qsa_states[qi].kv_pooled &&
                                       slot_ss(tb).qsa_states[qi].shared_map != nullptr;
                 strata::kernels::QsaScoreGroups sg{};
                 strata::kernels::KvResolveGroups rg{};
@@ -2810,12 +2815,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             qsa_block_topk(scores_ + (size_t) first * max_blocks_, step_ + first * kStepCount, m, max_blocks_,
                                            cap_, s, sel_ + (size_t) first * cap_, cs);
                         }
-                        qsa_kv_resolve(sx, *g_, sel_ + (size_t) first * cap_, step_ + first * kStepCount, m, cap_, cs);
+                        const int64_t fb_max_blk = (cap_ + s.page_size - 1) / s.page_size + 2;
+                        const int64_t fb_max_rows = (sx.kv_pooled && sx.kv_mode == 1 && sx.shared_map != nullptr)
+                            ? std::max<int64_t>(1, sx.shared_map->n_slots / fb_max_blk) : (int64_t) m;
                         const QsaAttnPools px = qsa_attn_pools(sx);
-                        qsa_decode_attn_batch(qcur_ + first * NH * HD, px, sel_ + (size_t) first * cap_,
-                                              step_ + first * kStepCount, cap_, s,
-                                              attn_scratch_ + (size_t) first * attn_scratch_floats_,
-                                              attn_ + first * NH * HD, m, cs);
+                        for (int r0 = first; r0 < first + m; r0 += (int) fb_max_rows) {
+                            const int cm = std::min(first + m - r0, (int) fb_max_rows);
+                            qsa_kv_resolve(sx, *g_, sel_ + (size_t) r0 * cap_, step_ + r0 * kStepCount, cm, cap_, cs);
+                            qsa_decode_attn_batch(qcur_ + r0 * NH * HD, px, sel_ + (size_t) r0 * cap_,
+                                                  step_ + r0 * kStepCount, cap_, s,
+                                                  attn_scratch_ + (size_t) r0 * attn_scratch_floats_,
+                                                  attn_ + r0 * NH * HD, cm, cs);
+                        }
                     }
                 } else {
                 if (!sidem) idx_select(cs);

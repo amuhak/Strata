@@ -177,6 +177,7 @@ struct SharedKvStreamMap {
     int32_t* miss_block = nullptr;  ///< (n_slots,) logical block per miss
     int32_t* miss_slot = nullptr;   ///< (n_slots,) assigned VRAM slot per miss
     int32_t* ctl = nullptr;         ///< kKvCtlInts: epoch, hand, last misses, overflow, u64 counters
+    int32_t* host_overflow = nullptr; ///< optional zero-copy mapped host flag set to 1 on overflow (cold path only)
     int64_t n_blocks = 0;
     int64_t n_slots = 0;
     int32_t n_owners = 0;

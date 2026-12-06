@@ -20744,12 +20744,165 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
+            // STRATA_REFILL_ASYNC=1 (opt-in; unset or 0: the refill above, which blocks the first token for the whole loan: 8 GB, ~0.4 s on an
+            // RTX 3090).  One GPU, serial windows, a loan of 2,048 slots or more: the loan's copies go out in slices on a stream of their own
+            // at the decode windows' boundaries, and a slice's experts become resident (host table, then the device table) only after its
+            // event has fired, so a window never reads a slot that is still being written.  Measured on the RTX 3090 (24.7K / 99K prompts):
+            // the first token 0.3 / 0.4 s earlier, the request 0.12 s shorter, but the decode of the first ~200 tokens ~15% slower: the experts
+            // not back yet run on the CPU, and the CPU and GPU kernels do not give the same last bits, so the answer can differ from the
+            // blocking refill's at a near-tie (it is bit-identical with --deterministic, where every missed expert runs on the GPU, but
+            // the loan then takes ~3 s to come back).  Hence off by default.  The adaptive tier waits until the loan is back; the next request
+            // (or anything that lends or refills) finishes it first (arf_drain), and the end of a request queues what is left, so the copies
+            // go on while the engine is idle.
+            static const bool arf_env = [] { const char* v = std::getenv("STRATA_REFILL_ASYNC"); return v != nullptr && v[0] != '0' && v[0] != '\0'; }();
+            constexpr size_t kArfSlice = 256;   // slots a slice copies (~0.4 GB, ~20 ms on a 24 GB/s link)
+            constexpr size_t kArfMinLent = 2048;   // slots: a loan smaller than this (~3.4 GB) is refilled the old way
+            constexpr int64_t kArfLag = 3;      // windows between a slice's issue and its experts running on the GPU
+            struct ArfSlice { size_t b, e; cudaEvent_t ev; int64_t due; };
+            std::deque<ArfSlice> arf_q;      // issued, not yet resident
+            PfPart* arf_part = nullptr;      // non-null while the loan of this part is coming back
+            size_t arf_next = 0;             // p.lent[arf_next..] not issued yet
+            cudaStream_t arf_cs = nullptr;
+            double arf_issue_ms = 0, arf_pub_ms = 0, arf_wait_ms = 0;
+            Clock::time_point arf_t0;
+            int64_t arf_slices = 0, arf_n = 0;   // slices issued; windows (ticks) since the loan began
+            const auto arf_eligible = [&]() -> bool {
+                // a small loan costs the old refill < 0.15 s, which the first windows' CPU-run experts eat again (measured: 3.4K prompt +95 ms)
+                const bool big = !pf_parts.empty() && pf_parts[0].lent.size() >= kArfMinLent;
+                const bool c[] = {arf_env, pf_parts.size() == 1, !pf_parts.empty() && !pf_parts[0].lent.empty() && big, stages.empty(), !multi_gpu,
+                                  !peer.valid(), o.batch == 0, !kvg.on, !pipe, !remote_caches, !remote_opt, !fs_swap, !ajob,
+                                  drive.d.fetch_admit == 0, srcp != nullptr, !pf_parts.empty() && pf_parts[0].cache != nullptr,
+                                  !pf_parts.empty() && pf_parts[0].dev < 0, !refill_blocking()};
+                static const char* const why[] = {"switch off", "not one part", "nothing lent", "layer split stages", "multi GPU", "peer",
+                                                  "--batch", "elastic K/V", "pipeline windows", "remote caches", "remote tier",
+                                                  "foresight swap", "async adaptive tier", "ADAPT_FETCH", "no expert source",
+                                                  "no cache", "not CUDA0", "STRATA_REFILL_BLOCKING"};
+                for (size_t k = 0; k < sizeof c / sizeof c[0]; ++k)
+                    if (!c[k]) {
+                        if (trace && k != 2) std::fprintf(stderr, "strata trace: async refill not used: %s\n", why[k]);
+                        return false;
+                    }
+                return true;
+            };
+            auto arf_issue = [&](size_t count, std::string& e) -> bool {
+                PfPart& p = *arf_part;
+                const size_t from = arf_next, to = std::min(p.lent.size(), arf_next + count);
+                if (to <= from) return true;
+                const auto t_is = Clock::now();
+                for (size_t k = from; k < to; ++k) {
+                    const int32_t i = p.lent[k].first, slot = p.lent[k].second;
+                    const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+                    const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+                    if (b == nullptr || !p.cache->fill_slot(slot, b, (void*) arf_cs, e, nb)) {
+                        if (e.empty()) e = "refilling a lent slot failed";
+                        return false;
+                    }
+                    srcp->note_async_read(b, arf_cs);   // #1237
+                }
+                cudaEvent_t ev = nullptr;
+                if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess || cudaEventRecord(ev, arf_cs) != cudaSuccess) {
+                    e = "the async refill's event failed";
+                    return false;
+                }
+                arf_q.push_back({from, to, ev, arf_n + kArfLag});
+                arf_next = to;
+                ++arf_slices;
+                arf_issue_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_is).count();
+                return true;
+            };
+            // the slices that are due (all of them with `all`) become resident once their copies have landed; the table goes up once
+            auto arf_publish = [&](bool all, std::string& e) -> bool {
+                PfPart& p = *arf_part;
+                bool any = false;
+                const auto t_pb = Clock::now();
+                while (!arf_q.empty() && (all || arf_q.front().due <= arf_n)) {
+                    ArfSlice& s = arf_q.front();
+                    const auto t_w = Clock::now();
+                    const cudaError_t q = cudaEventSynchronize(s.ev);
+                    arf_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_w).count();
+                    if (q != cudaSuccess) { e = std::string("the async refill failed: ") + cudaGetErrorString(q); return false; }
+                    for (size_t k = s.b; k < s.e; ++k) {
+                        host_res[(size_t) p.lent[k].first] = p.lent[k].second;
+#if defined(_WIN32)
+                        srcp->release(p.lent[k].first / g.n_expert, p.lent[k].first % g.n_expert);
+#endif
+                    }
+                    cudaEventDestroy(s.ev);
+                    arf_q.pop_front();
+                    any = true;
+                }
+                if (any) {
+                    const cudaError_t r = res_upload();
+                    if (r != cudaSuccess) { e = std::string("the residency table update failed: ") + cudaGetErrorString(r); return false; }
+                    arf_pub_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_pb).count();
+                }
+                if (arf_q.empty() && arf_next >= p.lent.size()) {   // all of it is back
+                    if (trace)
+                        std::fprintf(stderr, "strata trace: async refill: %zu slots in %lld slices, back %.1f ms after the prompt, %.1f ms of issue, %.1f ms publishing (%.1f waiting)\n",
+                                     p.lent.size(), (long long) arf_slices,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - arf_t0).count(), arf_issue_ms, arf_pub_ms, arf_wait_ms);
+                    p.lent.clear();
+                    p.lent_chunk = 0;
+                    arf_part = nullptr;
+                }
+                return true;
+            };
+            auto arf_begin = [&](std::string& e) -> bool {
+                if (arf_cs == nullptr && cudaStreamCreateWithFlags(&arf_cs, cudaStreamNonBlocking) != cudaSuccess) { e = "the async refill's stream failed"; return false; }
+                PfPart& p = pf_parts[0];
+                // the prompt's kernels are done with the lent bytes (the old refill's legacy-stream copies waited for them implicitly)
+                if (cudaDeviceSynchronize() != cudaSuccess) { e = "the prompt's streams failed before the async refill"; return false; }
+                // the boundary scrub (refill_issue's first step) lands before any window can read the slot below the loan
+                if (p.first_now >= 0 && (!p.cache->scrub_loan_boundary(p.first_now, e, (void*) arf_cs) ||
+                                         cudaStreamSynchronize(arf_cs) != cudaSuccess)) {
+                    if (e.empty()) e = "the loan boundary scrub failed";
+                    return false;
+                }
+                // the hottest experts first: the cache's slots are in the expert profile's order, so the lowest slot of the loan is the one
+                // a decode window is most likely to route to
+                std::sort(p.lent.begin(), p.lent.end(), [](const std::pair<int32_t, int32_t>& a, const std::pair<int32_t, int32_t>& b) { return a.second < b.second; });
+                arf_part = &p;
+                arf_next = 0;
+                arf_issue_ms = arf_pub_ms = arf_wait_ms = 0;
+                arf_slices = 0;
+                arf_n = 0;
+                arf_t0 = Clock::now();
+                return arf_issue(kArfSlice, e);
+            };
+            // the window boundary.  The schedule counts windows, never time, so the residency every window sees (and with it every output
+            // bit: a CPU-computed expert is not bitwise a GPU one) is the same from run to run: a slice becomes resident kArfLag windows after
+            // it was issued, and one is issued every kArfLag windows - a copy takes ~20 ms, a window 7+, so the wait is rare
+            auto arf_tick = [&](std::string& e) -> bool {
+                if (arf_part == nullptr) return true;
+                ++arf_n;
+                if (!arf_publish(false, e)) return false;
+                if (arf_part != nullptr && arf_n % kArfLag == 0 && arf_next < arf_part->lent.size() && !arf_issue(kArfSlice, e)) return false;
+                return true;
+            };
+            // everything issued and landed: before the next request, a lend, a refill
+            auto arf_drain = [&](std::string& e) -> bool {
+                if (arf_part == nullptr) return true;
+                if (arf_next < arf_part->lent.size() && !arf_issue(arf_part->lent.size() - arf_next, e)) return false;
+                return arf_publish(true, e);
+            };
+            // a request is over: the rest of the loan is queued now, so the copies run while the engine is idle
+            auto arf_queue_rest = [&](std::string& e) -> bool {
+                if (arf_part == nullptr || arf_next >= arf_part->lent.size()) return true;
+                return arf_issue(arf_part->lent.size() - arf_next, e);
+            };
+            // where the old code refilled (the windows that follow, or the end of the prompt): the loan starts coming back instead
+            auto refill_after_prompt = [&](std::string& e, bool may_async) -> bool {
+                if (arf_part != nullptr) return true;   // already on its way back
+                if (may_async && arf_eligible()) return arf_begin(e);
+                return refill(e);
+            };
             // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
             // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
             // participant's own cache, and marking only that participant's own layers
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
                 seg_lend = 0;
+                if (!arf_drain(e)) return false;   // STRATA_REFILL_ASYNC: the last request's loan is back first
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
@@ -21584,6 +21737,10 @@ int main(int argc, char** argv) {
                 return true;
             };
             apply_pending(true);
+            if (!arf_drain(err)) {   // STRATA_REFILL_ASYNC: the last request's loan comes back before anything else touches the cache
+                std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                return 1;
+            }
             const auto drain_t0 = Clock::now();
             const bool drained_ok = adapt_tick(true);
             // 149: how long the request waited for the adaptive round still in flight (in the prompt's time)
@@ -21729,7 +21886,7 @@ int main(int argc, char** argv) {
                 if (to <= at) continue;
                 err.clear();
                 const bool win = windows_ok(at, to);
-                if (win && !refill(err)) {
+                if (win && !refill_after_prompt(err, !cancelled)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
                 }
@@ -21799,7 +21956,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
-            if (!refill(err)) {
+            if (!refill_after_prompt(err, !cancelled)) {   // (STRATA_REFILL_ASYNC: the first window does not wait for the loan)
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
             }
@@ -22841,6 +22998,10 @@ int main(int argc, char** argv) {
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
+                if (arf_part != nullptr && !arf_tick(err)) {   // the loan's slices that have landed are resident from this window on
+                    std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                    return 1;
+                }
                 policy.set_context(p);
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
                 bool from_sfx = false;
@@ -23236,7 +23397,7 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
-                if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                if (!drive.d.usage.empty() && !ajob && pending.empty() && arf_part == nullptr && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
@@ -23760,6 +23921,8 @@ int main(int argc, char** argv) {
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0));
             std::fflush(stdout);
+            if (arf_part != nullptr && !arf_queue_rest(err))   // STRATA_REFILL_ASYNC: the loan's remaining copies run while the engine idles
+                std::fprintf(stderr, "strata serve: queueing the rest of the lent slots failed: %s\n", err.c_str());
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;

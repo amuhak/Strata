@@ -1635,7 +1635,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
     // the same as without them.
-    const bool dev_hits = !batch_rec_ && device_hits_active();
+    const bool dev_hits = (!batch_rec_ || batch_dev_hits_) && device_hits_active();
 #if defined(STRATA_GPU_METAL)
     constexpr bool tail_renorm_env = false;
 #else
@@ -1900,7 +1900,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             pending = false;
         }
         // STRATA_HC_QONE: the mixer-side read's q8_1 image (and a GDN layer's interleaved copy) written by the read itself
-        const bool hc_qone = g_hc_qone() && qcnt_ == nullptr && !g_megakernel() && !batch_rec_ && tb == 0 && n >= 1 && n <= 4;
+        const bool hc_qone = g_hc_qone() && qcnt_ == nullptr && !g_megakernel() && (!batch_rec_ || batch_dev_hits_) && tb == 0 && n >= 1 && n <= 4;
         bool hc_il_req = false;
         int *hc_il_bm = nullptr, *hc_il_pm = nullptr; float* hc_il_dl = nullptr; int hc_il_cp = 0;
         if (hc_qone && !is_qsa_layer(g, l) && n >= 2 && g_qil_gdn() && g_mmvq_il()) {
@@ -2035,7 +2035,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
                 if (!q8_attn)   // (STRATA_QIL_GDN: the interleaved copy the staged qkv / gate projections read comes with the blocks)
-                    quant_in(xm, (int) N, g_qil_gdn() && !batch_rec_ && g_mmvq_il() &&
+                    quant_in(xm, (int) N, g_qil_gdn() && (!batch_rec_ || batch_dev_hits_) && g_mmvq_il() &&
                                               strata::kernels::native_mmvq_il_supported(wqkv->native_type, n, (int) C));
                 if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
@@ -2295,9 +2295,39 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 // Precompute batch QSA slot groups & mode flags so selection, resolve, and attention can be batched
                 // across distinct slots (even with kv_mode==1 streamed KV).
-                bool stream_opt_ok = batch_rec_ && batch_qsa_stream_opt_on() && te > tb;
+                bool shared_pool_ok = batch_rec_ && te > tb && slot_ss(tb).qsa_states[qi].kv_pooled &&
+                                      slot_ss(tb).qsa_states[qi].shared_map != nullptr;
                 strata::kernels::QsaScoreGroups sg{};
                 strata::kernels::KvResolveGroups rg{};
+                strata::kernels::SharedKvResolve sr_shared{};
+                if (shared_pool_ok) {
+                    const QsaState& s0 = slot_ss(tb).qsa_states[qi];
+                    sr_shared.map = *s0.shared_map;
+                    sr_shared.slots = qsa_attn_pools(s0);
+                    sr_shared.fmt = qsa_kv_format(s0);
+                    for (int t = tb; t < te && shared_pool_ok;) {
+                        const int first = t;
+                        while (t < te && brow_[t] == brow_[first]) ++t;
+                        const int ntok = t - first;
+                        const QsaState& sx = slot_ss(first).qsa_states[qi];
+                        if (sg.ng >= strata::kernels::kScoreMaxGroups || sr_shared.ng >= strata::kernels::kKvResolveMaxGroups ||
+                            ntok > 8 || !sx.idx_pooled || !sx.idx_dead || !sx.kv_pooled ||
+                            sx.shared_map != s0.shared_map || sx.kv_owner < 0) {
+                            shared_pool_ok = false;
+                            break;
+                        }
+                        sg.pooled[sg.ng] = sx.idx_pooled;
+                        sg.dead[sg.ng] = sx.idx_dead;
+                        sg.first[sg.ng] = first - tb;
+                        sg.ntok[sg.ng] = ntok;
+                        ++sg.ng;
+                        sr_shared.owner[sr_shared.ng] = sx.kv_owner;
+                        sr_shared.first[sr_shared.ng] = first - tb;
+                        sr_shared.ntok[sr_shared.ng] = ntok;
+                        ++sr_shared.ng;
+                    }
+                }
+                bool stream_opt_ok = !shared_pool_ok && batch_rec_ && batch_qsa_stream_opt_on() && te > tb;
                 if (stream_opt_ok) {
                     const int64_t max_pages_per_q = (cap_ + s.page_size - 1) / s.page_size + 1;
                     for (int t = tb; t < te && stream_opt_ok;) {
@@ -2345,18 +2375,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 }
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
-                if (batch_rec_ && g_qsa_slots && !stream_opt_ok)
+                if (batch_rec_ && g_qsa_slots && !stream_opt_ok && !shared_pool_ok)
                     for (int t = tb; t < te; ++t) streamed = streamed || slot_ss(t).qsa_states[qi].kv_mode == 1;
                 // STRATA_BATCH_ATTN_ROWS=1: the window's rows in ONE launch per step - scores with each row's
                 // own indexer keys, the top-k over all rows (row-independent), attention with each row's own pools -
                 // instead of 3-4 one-row launches per row; the same per-row arithmetic.  Not with KV streaming
                 // (qsa_kv_resolve has work per slot then).
-                bool rows_ok = batch_rec_ && !stream_opt_ok && g_batch_attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
+                bool rows_ok = batch_rec_ && !stream_opt_ok && !shared_pool_ok && g_batch_attn_rows &&
+                               te - tb <= strata::kernels::kAttnRowsMax;
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 auto idx_select = [&](cudaStream_t ns) {
                     if (batch_rec_) {
                         const int n_rows = te - tb;
-                        if (stream_opt_ok) {
+                        if (stream_opt_ok || shared_pool_ok) {
                             if (!strata::kernels::qsa_block_scores_slot_groups(
                                     sg, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, max_blocks_, s,
                                     scores_ + (size_t) tb * max_blocks_, ns)) {
@@ -2573,16 +2604,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!sidem) idx_query(cs);
                 }
                 stamp(l, 10, grp);
-                if (stream_opt_ok) {
+                if (stream_opt_ok || shared_pool_ok) {
                     if (!sidem) idx_select(cs);
                     else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
                         err = "verify: the indexer's branch could not join";
                         return false;
                     }
                     stamp(l, 11, grp);
-                    if (rg.ng > 0)
+                    if (shared_pool_ok) {
+                        strata::kernels::kv_stream_resolve_shared(sr_shared, sel_ + (size_t) tb * cap_,
+                                                                  step_ + tb * kStepCount, cap_, s, cs);
+                    } else if (rg.ng > 0) {
                         strata::kernels::kv_stream_resolve_groups(rg, sel_ + (size_t) tb * cap_,
                                                                   step_ + tb * kStepCount, cap_, s, cs);
+                    }
                     stamp(l, 12, grp);
                     if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
@@ -4359,7 +4394,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         // perf-3090: the step published its ids in its own slot (the window was recorded with the skip word)
-        const size_t ids_slot = (!batch_rec_ && device_hits_active() && skip_hit_ok()) ? (size_t) k * (size_t) ids_stride_ : 0;
+        const size_t ids_slot = ((!batch_rec_ || batch_dev_hits_) && device_hits_active() && skip_hit_ok()) ? (size_t) k * (size_t) ids_stride_ : 0;
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + ids_slot + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
@@ -4637,7 +4672,7 @@ void Verifier::set_plan_slot(int grp) {
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
-    sink_.device_hits_only = !last_batch_ && device_hits_active();
+    sink_.device_hits_only = (!last_batch_ || batch_dev_hits_) && device_hits_active();
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this
@@ -5759,7 +5794,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         // The recorded graph consumes the helper mask and weighted sum just as
         // the solo graph does. Reset both and supply this layer's routing weights.
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
+        const size_t ids_slot = (batch_dev_hits_ && device_hits_active() && skip_hit_ok()) ? (size_t) k * (size_t) ids_stride_ : 0;
+        if (pool != nullptr) pool(user, h_x_, h_ids_ + ids_slot, S, ss_->k, h_ymiss_, l);
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -5981,7 +6017,8 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         cur_layer_ = want - 1;
         set_plan_slot(0);
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
+        const size_t ids_slot = (batch_dev_hits_ && device_hits_active() && skip_hit_ok()) ? (size_t) k * (size_t) ids_stride_ : 0;
+        if (pool != nullptr) pool(user, h_x_, h_ids_ + ids_slot, S, ss_->k, h_ymiss_, lb_ + k);
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);

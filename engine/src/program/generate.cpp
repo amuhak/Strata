@@ -74,6 +74,7 @@
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/kv_grow_rules.hpp"
+#include "strata/core/kv_pool.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
@@ -829,6 +830,8 @@ struct Options {
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
+    bool kv_pool = false;              ///< unified shared KV/indexer/GDN pool (--kv-pool, STRATA_KV_POOL=1)
+    int64_t kv_pool_tokens = 0;        ///< shared host KV token budget (--kv-pool-tokens N; 0 = max_context)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
@@ -4036,6 +4039,9 @@ int main(int argc, char** argv) {
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
+        else if (a == "--kv-pool") o.kv_pool = true;
+        else if (a == "--no-kv-pool") o.kv_pool = false;
+        else if (a == "--kv-pool-tokens") o.kv_pool_tokens = std::atoll(next("--kv-pool-tokens"));
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
         else if (a == "--gr-fp32-activations") o.gr_fp32_activations = true;
@@ -4552,11 +4558,18 @@ int main(int argc, char** argv) {
         } else (void) cudaGetLastError();
     }
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(_WIN32)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(_WIN32)
     // Linux CUDA, 2 or more batch slots: the exact parallel-request stack is the engine's own default (QUAL-PAR bit-exact; it was the launcher's
     // PARALLEL_STACK_ENV).  Each switch keeps =0 as its off switch and a value the user set is kept.  Before any engine code reads them.
     strata::core::apply_parallel_defaults_cuda(true, o.batch);
     strata::core::apply_gdn_defaults_cuda(true);   // STRATA_GDN_TC=1, STRATA_GDN_CONVL2=2 (owner yes 2026-11-07; was the launcher's GDN_STACK_CUDA)
+#else
+    if (o.kv_pool && o.batch >= 2) {
+        strata::core::apply_parallel_defaults_cuda(true, o.batch);
+        if (std::getenv("STRATA_BATCH_SIDE_MIXER") == nullptr) _putenv_s("STRATA_BATCH_SIDE_MIXER", "1");
+    }
+#endif
 #endif
     if (!o.prefill_cap_warn.empty() && !o.prefill_cap_warn_skip)
         std::fprintf(stderr, "strata: WARNING --prefill %s: prompt chunks of 8192 tokens or more crashed the engine "
@@ -5204,7 +5217,7 @@ int main(int argc, char** argv) {
         const bool narrow = strata::kernels::kVerifyMaxT == strata::kernels::kVerifyNarrowT;
         strata::core::LookupDefaultIn ld;
         ld.env_off = env_off, ld.narrow_window = narrow, ld.serve = o.serve, ld.multi_gpu = multi_gpu;
-        ld.layer_split = !o.layer_split.empty(), ld.batch = o.batch > 1, ld.dflash2 = o.draft == "dflash2";
+        ld.layer_split = !o.layer_split.empty(), ld.batch = o.batch > 1 && !o.kv_pool, ld.dflash2 = o.draft == "dflash2";
         ld.lookup_chain = o.lookup_chain > 0, ld.suffix_draft = o.suffix_draft > 0, ld.spec_at_least_2 = o.spec >= 2;
 #if defined(STRATA_GPU_METAL)
         ld.metal_build = true;   // (Metal's windows hold 8 rows and it has no 12-row window: "metal window: window size out of range")
@@ -5738,7 +5751,7 @@ int main(int argc, char** argv) {
         }
         const char* dh_env = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         if (dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack && o.layer_split.empty() &&
-            o.batch <= 0 && o.peer_device < 0) {
+            (o.batch <= 0 || o.kv_pool) && o.peer_device < 0) {
             o.pcie_frac = 0.0;
             o.pcie_frac_auto = false;
             std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1 -> pcie_frac 0.00 "
@@ -7870,9 +7883,41 @@ int main(int argc, char** argv) {
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
     // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
+    strata::core::KvPoolManager kv_pool_mgr;
     {
         const strata::core::OnDevice on0(primary_device);   // STRATA_PRIMARY_DEVICE (upstream: a literal 0)
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
+        // --kv-pool (opt-in): unified shared resident VRAM KV, slabbed host KV, and VMM idx_pooled + gdn_state.
+        {
+            const char* pe = std::getenv("STRATA_KV_POOL");
+            const bool asked = (pe != nullptr && pe[0] != '\0') ? (pe[0] != '0') : o.kv_pool;
+            const char* te = std::getenv("STRATA_KV_POOL_TOKENS");
+            if (o.kv_pool_tokens <= 0 && te != nullptr && std::atoll(te) > 0) o.kv_pool_tokens = std::atoll(te);
+            const bool can = asked && !multi_gpu && o.kv_resident > 0 && strata::core::vmm_available() &&
+                             !o.kv_grow && o.peer_device < 0 && g.n_qsa_layers() > 0;
+            if (asked && !can) {
+                std::fprintf(stderr, "strata generate: WARNING: --kv-pool is off (needs single GPU, --kv-resident > 0, CUDA VMM, no --kv-grow)\n");
+            } else if (can) {
+                strata::core::KvPoolConfig pcfg;
+                pcfg.enabled = true;
+                pcfg.max_cells = o.max_context;
+                pcfg.budget_tokens = o.kv_pool_tokens > 0 ? o.kv_pool_tokens : o.max_context;
+                pcfg.kv_resident_cells = o.kv_resident;
+                const int want_batch = (o.serve && o.batch >= 2 && !split_same)
+                    ? std::min<int>(o.batch, strata::kernels::kKvSharedMaxOwners - 1) : 0;
+                pcfg.max_owners = 1 + want_batch;
+                pcfg.kv_format = o.kv == "k8v4" ? strata::kernels::kKvHybrid
+                               : o.kv == "q4_0" ? strata::kernels::kKvQ4
+                               : o.kv == "int8" ? strata::kernels::kKvInt8
+                                                : strata::kernels::kKvF16;
+                std::string perr;
+                if (!kv_pool_mgr.init(g, pcfg, perr)) {
+                    std::fprintf(stderr, "strata generate: --kv-pool init failed: %s\n", perr.c_str());
+                    return 1;
+                }
+                strata::core::kv_pool_set_active(&kv_pool_mgr);
+            }
+        }
         // the elastic K/V (--kv-grow, see kvg_ensure): one GPU, the whole K/V in VRAM (no streaming), a profiled cache
         // that can give slots up, and every expert in RAM for the CPU to compute the ones it gives up
         {
@@ -7880,7 +7925,7 @@ int main(int argc, char** argv) {
             bool remote = false;
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
-            const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
+            const bool on = asked && !kv_pool_mgr.initialized() && !multi_gpu && o.kv_resident <= 0 &&
                             !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
@@ -7892,19 +7937,25 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
-        if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+        if (kv_pool_mgr.initialized()) strata::core::kv_pool_set_init_context(0, false);
+        const uint64_t ss_bytes = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+        if (cudaMalloc(&sbuf, ss_bytes) != cudaSuccess) {
+            strata::core::kv_pool_set_init_context(-1, false);
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
         }
         if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+            strata::core::kv_pool_set_init_context(-1, false);
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
+        strata::core::kv_pool_set_init_context(-1, false);
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM\n",
+                                 "%.2f GiB of pinned RAM%s\n",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+                         (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0,
+                         kv_pool_mgr.initialized() ? " (pooled, on-demand)" : "");
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
@@ -8229,12 +8280,24 @@ int main(int argc, char** argv) {
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+            const bool pooled_k = kv_pool_mgr.initialized() && k == 0;
+            if (pooled_k) strata::core::kv_pool_set_init_context(1, true);
+            const uint64_t bytes = pooled_k
+                ? strata::core::session_bytes(g, o.max_context, K, lo, hi, /*with_rope=*/false, /*batch_lean=*/true)
+                : strata::core::session_bytes(g, o.max_context, K, lo, hi);
+            strata::core::kv_pool_set_init_context(-1, false);
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                if (pooled_k) strata::core::kv_pool_set_init_context(b + 1, true);
+                const bool ok_alloc = (cudaMalloc(&buf, bytes) == cudaSuccess);
+                const uint64_t ok_init = ok_alloc ? (pooled_k
+                    ? strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi,
+                                                 &ss.qsa_states[ss.qsa_primary()], /*batch_lean=*/true)
+                    : strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi)) : 0;
+                strata::core::kv_pool_set_init_context(-1, false);
+                if (!ok_alloc || ok_init == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
@@ -8248,6 +8311,7 @@ int main(int argc, char** argv) {
                 strata::core::session_zero(*u, g, nullptr, nullptr);
                 bslot_ss[k].push_back(std::move(u));
             }
+            if (pooled_k) kv_pool_mgr.reset_all_resident(nullptr);
             cudaDeviceSynchronize();
             size_t fb = 0, tb = 0;
             cudaMemGetInfo(&fb, &tb);
@@ -9369,7 +9433,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+        const int64_t kv_pool_res_b = kv_pool_mgr.initialized() ? (int64_t) kv_pool_mgr.vram_reserve_bytes() : 0;
+        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first + kv_pool_res_b;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // Heterogeneous Unsloth packs (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, etc.) mix ~5 MiB Q8_0 outlier layers with
         // smaller K/IQ layers (1.3-3.1 MiB). Sizing auto slots from max_blob under-counts capacity by 40-150% and can
@@ -9394,7 +9459,7 @@ int main(int argc, char** argv) {
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
-        post_cache_extra_b = (prefill_mib << 20) + mtp_bind + post_cache_late_b;
+        post_cache_extra_b = (prefill_mib << 20) + mtp_bind + post_cache_late_b + kv_pool_res_b;
         int64_t slots = auto_slots.slots;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
 #if defined(STRATA_GPU_METAL)
@@ -15239,11 +15304,15 @@ int main(int argc, char** argv) {
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
                               : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch"
                               : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
-        if (fetch_off == nullptr && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
+        const bool no_pcie_ok = (fetch_off == nullptr || (o.kv_pool && std::strcmp(fetch_off, "--batch") == 0)) &&
+                                !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on();
+        if (no_pcie_ok) {
             ver.set_no_pcie_share(true);
+            if (o.kv_pool && o.batch > 0) ver.set_batch_device_hits(true);
             if (ver.device_hits_active())
-                std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
-                                     "(--pcie-frac 0: no plan/PCIe flag waits)\n");
+                std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device%s "
+                                     "(--pcie-frac 0: no plan/PCIe flag waits)\n",
+                             ver.batch_device_hits() ? " (solo + batch)" : "");
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
@@ -16402,10 +16471,16 @@ int main(int argc, char** argv) {
                         (long long) o.prefill_chunk, sp.stage_count(),
                         (long long) strata::prefill::Prefill::stream_all_min_tokens(),
                         strata::prefill::Prefill::pipe_setting(),
-                        o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
-                                       " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
-                                       " batch_groups=" + std::to_string(o.batch_groups) +
-                                       " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "");
+                        ((o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
+                                         " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
+                                         " batch_groups=" + std::to_string(o.batch_groups) +
+                                         " slot_read=" + std::to_string(slot_read_cap ? 1 : 0))
+                                      : std::string()) +
+                         (kv_pool_mgr.initialized() ? (" kv_pool=1 kv_pool_tokens=" +
+                                                       std::to_string(kv_pool_mgr.stats().budget_slabs * kv_pool_mgr.stats().slab_tokens) +
+                                                       " kv_pool_slabs=" + std::to_string(kv_pool_mgr.stats().budget_slabs) +
+                                                       " kv_pool_slab_tokens=" + std::to_string(kv_pool_mgr.stats().slab_tokens))
+                                                    : std::string())).c_str());
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
                 auto& M = strata::core::manifest::instance();
                 M.engine("version", STRATA_VERSION);
@@ -16543,6 +16618,11 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> wtok((size_t) o.spec, 1), wout((size_t) o.spec + 1, 0);
                 std::string werr, wlist;
                 bool wok = true;
+                if (kv_pool_mgr.initialized() && !kv_pool_mgr.ensure_owner(0, 64, werr, true, main_cs)) {
+                    wok = false;
+                } else if (kv_pool_mgr.initialized()) {
+                    cudaStreamSynchronize(main_stream);
+                }
                 for (int t = 1; t <= o.spec && wok; ++t) {
                     if (!((lookup_size_mask(o) >> t) & 1u)) continue;
                     bool no_vram = false;
@@ -16568,6 +16648,7 @@ int main(int argc, char** argv) {
                 } else {
                     strata::core::session_zero(ss, g, nullptr, main_cs);
                     cudaStreamSynchronize(main_stream);
+                    if (kv_pool_mgr.initialized()) kv_pool_mgr.release_owner(0, main_cs);
                 }
                 drive.d.layers = 0;
                 drive.d.experts = 0;
@@ -17082,8 +17163,115 @@ int main(int argc, char** argv) {
             if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
             return true;
         };
+        // --kv-pool helpers: reclaim idle slots, release owners, zero-copy transfer between ss (owner 0) and bslot (owner b+1)
+        auto kvpool_release_slot = [&](int b) {
+            if (!kv_pool_mgr.initialized() || b < 0 || b >= (int) bs.size()) return;
+            BSlot& sl = bs[(size_t) b];
+            if (sl.active) return;
+            kv_pool_mgr.release_owner(b + 1);
+            sl.cached = false;
+            sl.partial = false;
+            sl.ids.clear();
+            sl.checks.clear();
+        };
+        auto kvpool_release_solo = [&]() {
+            if (!kv_pool_mgr.initialized()) return;
+            kv_pool_mgr.release_owner(0);
+            live_ok = false;
+            live.clear();
+            live_imgs.clear();
+            checks.clear();
+        };
+        auto kvpool_reclaim_one_idle = [&](int exclude_slot) -> bool {
+            if (!kv_pool_mgr.initialized()) return false;
+            int victim = -1;
+            int64_t best_slabs = 0;
+            for (int b = 0; b < (int) bs.size(); ++b) {
+                if (b == exclude_slot || bs[(size_t) b].active) continue;
+                const int64_t s = kv_pool_mgr.host_slabs_mapped(b + 1);
+                const bool has_vmm = kv_pool_mgr.gdn_mapped(b + 1) || kv_pool_mgr.idx_chunks_mapped(b + 1) > 0;
+                if (s > 0 || has_vmm) {
+                    if (victim < 0 || s > best_slabs) { victim = b; best_slabs = s; }
+                }
+            }
+            if (victim >= 0) {
+                kvpool_release_slot(victim);
+                kv_pool_mgr.record_idle_eviction();
+                return true;
+            }
+            return false;
+        };
+        auto kvpool_ensure_with_reclaim = [&](int owner, int64_t need_tokens, int protect_slot, std::string& e,
+                                              bool gdn_zero = true) -> bool {
+            if (!kv_pool_mgr.initialized()) return true;
+            while (!kv_pool_mgr.can_fit(owner, need_tokens)) {
+                if (!kvpool_reclaim_one_idle(protect_slot)) {
+                    const auto st = kv_pool_mgr.stats();
+                    char buf[192];
+                    std::snprintf(buf, sizeof buf, "kvpool full (slabs=%lld/%lld vmm=%lld/%lld need_tokens=%lld)",
+                                  (long long) st.used_slabs, (long long) st.budget_slabs,
+                                  (long long) st.used_vmm_chunks, (long long) st.budget_vmm_chunks,
+                                  (long long) need_tokens);
+                    e = buf;
+                    return false;
+                }
+            }
+            return kv_pool_mgr.ensure_owner(owner, need_tokens, e, gdn_zero, nullptr);
+        };
+        auto kvpool_copy_small_state = [&](const strata::core::SessionState& from, strata::core::SessionState& to,
+                                           const std::vector<int32_t>& ids, std::string& e) -> bool {
+            const size_t ple_b = (size_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * sizeof(float);
+            const auto qsh = strata::kernels::qsa_real_shapes();
+            const size_t tail_b = (size_t) (qsh.idx_block - 1) * (size_t) g.idx_key_dim * sizeof(float);
+            const size_t dead_b = (size_t) g.idx_key_dim * sizeof(float);
+            if (from.ple_hist && to.ple_hist &&
+                cudaMemcpyAsync(to.ple_hist, from.ple_hist, ple_b, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                e = "kvpool small state copy: ple_hist failed";
+                return false;
+            }
+            for (int64_t j = 0; j < from.qsa_alloc; ++j) {
+                const auto& a = from.qsa_states[from.qsa_ord0 + j];
+                const auto& b = to.qsa_states[to.qsa_ord0 + j];
+                if (cudaMemcpyAsync(b.idx_tail, a.idx_tail, tail_b, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                    cudaMemcpyAsync(b.idx_dead, a.idx_dead, dead_b, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                    cudaMemcpyAsync(b.idx_block_pos, a.idx_block_pos, sizeof(int32_t), cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                    e = "kvpool small state copy: indexer tail/dead failed";
+                    return false;
+                }
+                if (!ids.empty()) {
+                    const size_t row = ids.size() / (size_t) qsh.idx_block;
+                    if (cudaMemcpyAsync(b.idx_pooled + row * (size_t) g.idx_key_dim, a.idx_dead, dead_b,
+                                        cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                        e = "kvpool small state copy: idx_pooled dead row failed";
+                        return false;
+                    }
+                }
+            }
+            const size_t tokens = ids.size();
+            to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;
+            to.ple_prev[1] = tokens >= 1 ? ids[tokens - 1] : -1;
+            return true;
+        };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
             const int64_t upto = (int64_t) ids.size();
+            if (kv_pool_mgr.initialized() && stages.empty()) {
+                strata::core::SessionState& to = *bslot_ss[0][(size_t) b];
+                if (!kv_pool_mgr.transfer_owner(0, b + 1, std::max<int64_t>(upto, 1), e, nullptr)) return false;
+                if (!kvpool_copy_small_state(ss, to, ids, e)) return false;
+                if (cudaDeviceSynchronize() != cudaSuccess) { e = "kvpool copy_to_slot: post sync failed"; return false; }
+                if (batch_mtp) {
+                    const strata::core::OnDevice on_mtp(mtp.device());
+                    strata::core::ConversationKv image;
+                    if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
+                        !strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                        !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(),
+                                                               draft_geometry, upto, false, e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                    slot_mtp[(size_t) b]->set_prompt_len(upto);
+                }
+                return true;
+            }
 #if defined(STRATA_GPU_METAL)
             // the running state and the K/V of the Metal window, not the session's device buffers
             return strata::metal_engine::window_slot_copy_main(true, b, upto, false, e);
@@ -17141,6 +17329,29 @@ int main(int argc, char** argv) {
             conversations.take_reuse();
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
+            if (kv_pool_mgr.initialized() && stages.empty()) {
+                strata::core::SessionState& from = *bslot_ss[0][(size_t) b];
+                if (!kv_pool_mgr.transfer_owner(b + 1, 0, std::max<int64_t>(upto, 1), e, nullptr)) return false;
+                if (at != nullptr) {
+                    if (!strata::core::conversation_checkpoint_restore(*at, ss, g, e)) return false;
+                } else {
+                    if (!kvpool_copy_small_state(from, ss, bs[(size_t) b].ids, e)) return false;
+                }
+                if (cudaDeviceSynchronize() != cudaSuccess) { e = "kvpool copy_from_slot: post sync failed"; return false; }
+                bs[(size_t) b].cached = false;
+                if (batch_mtp) {
+                    const strata::core::OnDevice on_mtp(mtp.device());
+                    strata::core::ConversationKv image;
+                    if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
+                        !strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
+                                                            draft_geometry, upto, false, e) ||
+                        !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                    mtp.set_prompt_len(upto);
+                }
+                return true;
+            }
 #if defined(STRATA_GPU_METAL)
             if (!strata::metal_engine::window_slot_copy_main(false, b, upto, at != nullptr, e)) return false;
             return at == nullptr || strata::core::conversation_checkpoint_restore(*at, ss, g, e);   // (the checkpoint's running state)
@@ -17353,6 +17564,56 @@ int main(int argc, char** argv) {
                 }
 #endif
             }
+            // --kv-pool: ensure every active slot has mapped slabs & VMM chunks for its next token(s).
+            // Fast path: 0 extra slabs & 0 extra VMM chunks (2 integer compares). On budget exhaustion,
+            // reclaim idle slots first, then cleanly preempt a victim active slot (BDONE <v> <prod> preempt).
+            if (kv_pool_mgr.initialized()) {
+                for (size_t b0 = 0; b0 < bs.size(); ++b0) {
+                    if (!bs[b0].active) continue;
+                    const int b = (int) b0;
+                    const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
+                    const int64_t need_pos = std::min<int64_t>(o.max_context, bs[b0].p + 2 + extra);
+                    const auto need = kv_pool_mgr.compute_need(b + 1, need_pos);
+                    if (need.extra_slabs == 0 && need.extra_vmm_chunks == 0) continue;
+                    std::string perr;
+                    while (!kvpool_ensure_with_reclaim(b + 1, need_pos, b, perr, /*gdn_zero=*/false)) {
+                        // Pick victim active slot v != b (prefer fewest produced tokens, tie-break highest slot id).
+                        int victim = -1;
+                        for (int u = 0; u < (int) bs.size(); ++u) {
+                            if (u == b || !bs[(size_t) u].active) continue;
+                            if (victim < 0 || bs[(size_t) u].produced < bs[(size_t) victim].produced ||
+                                (bs[(size_t) u].produced == bs[(size_t) victim].produced && u > victim))
+                                victim = u;
+                        }
+                        if (victim < 0 && in_prompt_read) {
+                            // Only this batch slot is active while owner 0 holds a large prompt read: preempt self cleanly.
+                            victim = b;
+                        }
+                        if (victim < 0) {
+                            std::printf("ERR kv-pool decode grow failed for slot %d: %s\n", b, perr.c_str());
+                            std::fflush(stdout);
+                            return false;
+                        }
+                        BSlot& vs = bs[(size_t) victim];
+                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - vs.t0).count();
+                        const int64_t vprod = vs.produced;
+                        const int64_t vpos = vs.p;
+                        vs.active = false;
+                        vs.stop = false;
+                        vs.cached = false;
+                        vs.partial = false;
+                        vs.ids.clear();
+                        vs.checks.clear();
+                        const int64_t freed = kv_pool_mgr.release_owner(victim + 1);
+                        kv_pool_mgr.record_preemption();
+                        std::fprintf(stderr, "strata kv-pool: preempted slot %d (pos=%lld, produced=%lld, freed=%lld slabs) for slot %d (pos=%lld)\n",
+                                     victim, (long long) vpos, (long long) vprod, (long long) freed, b, (long long) bs[b0].p);
+                        std::printf("BDONE %d %lld preempt %.1f\n", victim, (long long) vprod, ms);
+                        std::fflush(stdout);
+                        if (victim == b) break;
+                    }
+                }
+            }
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active) continue;
@@ -17516,6 +17777,7 @@ int main(int argc, char** argv) {
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        if (kv_pool_mgr.initialized() && !sl.cached) kvpool_release_slot(b);
                         break;
                     }
                     sl.x = y;
@@ -18620,6 +18882,30 @@ int main(int argc, char** argv) {
             if (line.rfind("BSTOP ", 0) == 0) {
                 const int b = std::atoi(line.c_str() + 6);
                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                continue;
+            }
+            if (line.rfind("BFREE ", 0) == 0) {
+                const int b = std::atoi(line.c_str() + 6);
+                if (kv_pool_mgr.initialized() && b >= 0 && b < (int) bs.size() && !bs[(size_t) b].active)
+                    kvpool_release_slot(b);
+                continue;
+            }
+            if (line == "FREE") {
+                if (kv_pool_mgr.initialized()) kvpool_release_solo();
+                continue;
+            }
+            if (line == "KSTAT") {
+                if (kv_pool_mgr.initialized()) {
+                    const auto st = kv_pool_mgr.stats();
+                    std::printf("KSTAT %lld %lld %lld %lld %llu %llu %llu\n",
+                                (long long) st.used_slabs, (long long) st.budget_slabs,
+                                (long long) st.used_vmm_chunks, (long long) st.budget_vmm_chunks,
+                                (unsigned long long) st.preemptions, (unsigned long long) st.idle_evictions,
+                                (unsigned long long) st.admission_waits);
+                } else {
+                    std::printf("KSTAT 0 0 0 0 0 0 0\n");
+                }
+                std::fflush(stdout);
                 continue;
             }
             if (line.rfind("BCO ", 0) == 0) {   // BCO <slot> <id,id,...>: kept for the next BGEN
@@ -20041,6 +20327,39 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            if (kv_pool_mgr.initialized()) {
+                // Ensure shared KV/VMM budget can hold this request BEFORE modifying ss or slot_source.
+                // If we are not continuing live (owner 0), release stale owner 0 resources first.
+                if (!from_live) kvpool_release_solo();
+                const int64_t need_tok = std::min<int64_t>(o.max_context, n + 16);
+                // When resuming from slot_source, its slabs & VMM chunks will transfer zero-copy to owner 0,
+                // so compute the net extra needed beyond what slot_source already holds.
+                auto net_fits = [&]() -> bool {
+                    if (slot_source < 0) return kv_pool_mgr.can_fit(0, need_tok);
+                    const auto need0 = kv_pool_mgr.compute_need(0, need_tok);
+                    const int64_t src_slabs = kv_pool_mgr.host_slabs_mapped(slot_source + 1);
+                    const int64_t src_vmm = (kv_pool_mgr.gdn_mapped(slot_source + 1) ? kv_pool_mgr.gdn_vmm_chunks() : 0) +
+                                            kv_pool_mgr.idx_chunks_mapped(slot_source + 1) * kv_pool_mgr.n_qsa();
+                    const auto st = kv_pool_mgr.stats();
+                    return st.used_slabs + std::max<int64_t>(0, need0.extra_slabs - src_slabs) <= st.budget_slabs &&
+                           st.used_vmm_chunks + std::max<int64_t>(0, need0.extra_vmm_chunks - src_vmm) <= st.budget_vmm_chunks;
+                };
+                while (!net_fits()) {
+                    if (!kvpool_reclaim_one_idle(slot_source)) break;
+                }
+                if (!net_fits()) {
+                    kv_pool_mgr.record_admission_wait();
+                    const auto st = kv_pool_mgr.stats();
+                    std::printf("ERR %s: kvpool full (slabs=%lld/%lld vmm=%lld/%lld need_tokens=%lld)\n",
+                                admit_slot >= 0 ? "BGEN" : "GEN",
+                                (long long) st.used_slabs, (long long) st.budget_slabs,
+                                (long long) st.used_vmm_chunks, (long long) st.budget_vmm_chunks,
+                                (long long) need_tok);
+                    std::fflush(stdout);
+                    admit_slot = -1;
+                    continue;
+                }
+            }
             if (slot_source >= 0) {
                 lent_slot = -1;   // (a longer start than the main session's)
                 const auto t0 = Clock::now();
@@ -20253,6 +20572,18 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     return 1;
                 }
+            }
+            if (kv_pool_mgr.initialized()) {
+                std::string perr;
+                const int64_t need_tok = std::min<int64_t>(o.max_context, n + 16);
+                if (!kvpool_ensure_with_reclaim(0, need_tok, -1, perr, /*gdn_zero=*/(resume == 0))) {
+                    kv_pool_mgr.record_admission_wait();
+                    std::printf("ERR %s: %s\n", admit_slot >= 0 ? "BGEN" : "GEN", perr.c_str());
+                    std::fflush(stdout);
+                    admit_slot = -1;
+                    continue;
+                }
+                cudaDeviceSynchronize();
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {
@@ -21693,6 +22024,11 @@ int main(int argc, char** argv) {
                             if (it->rfind("BSTOP ", 0) == 0) {
                                 const int b = std::atoi(it->c_str() + 6);
                                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                it = in_lines.erase(it);
+                            } else if (it->rfind("BFREE ", 0) == 0) {
+                                const int b = std::atoi(it->c_str() + 6);
+                                if (kv_pool_mgr.initialized() && b >= 0 && b < (int) bs.size() && !bs[(size_t) b].active)
+                                    kvpool_release_slot(b);
                                 it = in_lines.erase(it);
                             } else if (it->rfind("BYIELD ", 0) == 0) {
                                 ys = std::atoi(it->c_str() + 7);
@@ -23316,6 +23652,20 @@ int main(int argc, char** argv) {
                     cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                cudaMemcpyHostToDevice);
                 }
+                // --kv-pool: ensure owner 0 has mapped slabs & VMM chunks for the solo verify window.
+                if (kv_pool_mgr.initialized()) {
+                    const int64_t need_sol = std::min<int64_t>(o.max_context, p + T + 2);
+                    const auto need = kv_pool_mgr.compute_need(0, need_sol);
+                    if (need.extra_slabs > 0 || need.extra_vmm_chunks > 0) {
+                        std::string perr;
+                        if (!kvpool_ensure_with_reclaim(0, need_sol, -1, perr, /*gdn_zero=*/false)) {
+                            std::printf("ERR %s\n", perr.c_str());
+                            std::fflush(stdout);
+                            return 1;
+                        }
+                        cudaDeviceSynchronize();
+                    }
+                }
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&
                     !kvg_ensure(p + T + 64, adapt_quiesce)) {
@@ -24093,6 +24443,18 @@ int main(int argc, char** argv) {
                     }
                 }
                 std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
+                if (kv_pool_mgr.initialized()) {
+                    if (cont) {
+                        // Owner 0 handed off its VMM chunks & host KV slabs to admit_slot: mark solo empty.
+                        live_ok = false;
+                        live.clear();
+                        live_imgs.clear();
+                        checks.clear();
+                    } else if (yielded_at < 0 && (cancelled || o.prompt_cache == 0 || produced_n >= admit_max_new ||
+                                                  std::strcmp(finish, "stop") == 0)) {
+                        kvpool_release_solo();
+                    }
+                }
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
                     rows_wait_t = Clock::now();
@@ -24261,10 +24623,15 @@ int main(int argc, char** argv) {
                 // (this device's owned ordinals; a split's other stages hold theirs)
                 uint64_t miss = 0, look = 0;
                 bool over = false;
-                for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
-                    const strata::kernels::KvStreamCounters c =
-                        strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
-                    miss += c.misses; look += c.lookups; over = over || c.overflow;
+                if (kv_pool_mgr.initialized()) {
+                    const auto c = kv_pool_mgr.aggregate_stream_counters();
+                    miss = c.misses; look = c.lookups; over = c.overflow;
+                } else {
+                    for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                        const strata::kernels::KvStreamCounters c =
+                            strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
+                        miss += c.misses; look += c.lookups; over = over || c.overflow;
+                    }
                 }
                 std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
                                      "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,

@@ -1091,6 +1091,9 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
+        self.kv_pool = bool(int(self.info.get("kv_pool") or 0))
+        self.kv_pool_preemptions = 0
+        self.kvpool_cv = threading.Condition()
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
@@ -1939,12 +1942,45 @@ class StrataEngine:
                 # #4451: no BDONE in the quarantine from an engine that still runs: the slot is NOT handed on with its
                 # lines still to come - the engine is ended instead (a dead engine's slots are free by being gone)
                 self._end_out_of_step(born, "the engine did not end a stopped batch slot (BSTOP) in time")
+            if confirmed and getattr(self, "kv_pool", False):
+                try:
+                    self._send_for(born, f"BFREE {slot}")
+                except EngineDied:
+                    pass
+                tail = []
             held[slot] = tail[:-1] if stream and tail else []
             with self.slot_cv:
                 busy[slot] = False
                 releasing.discard(slot)
                 self.slot_cv.notify_all()
+            if getattr(self, "kv_pool", False) and hasattr(self, "kvpool_cv"):
+                with self.kvpool_cv:
+                    self.kvpool_cv.notify_all()
         threading.Thread(target=wait, daemon=True).start()
+
+    def _kvpool_release_slot(self, born: int, slot: int | None) -> None:
+        if not getattr(self, "kv_pool", False) or slot is None:
+            return
+        try:
+            self._send_for(born, f"BFREE {slot}")
+        except EngineDied:
+            pass
+        if slot < len(self.slot_held):
+            self.slot_held[slot] = []
+        if hasattr(self, "kvpool_cv"):
+            with self.kvpool_cv:
+                self.kvpool_cv.notify_all()
+
+    def _kvpool_release_solo(self, born: int) -> None:
+        if not getattr(self, "kv_pool", False):
+            return
+        try:
+            self._send_for(born, "FREE")
+        except EngineDied:
+            pass
+        if hasattr(self, "kvpool_cv"):
+            with self.kvpool_cv:
+                self.kvpool_cv.notify_all()
 
     BGEN_REFUSALS_MAX = 6    # #1994: how often one request tries another slot after the engine refused a BGEN
     SLOT_PARK_S = 2.0        # ... and how long a refused slot stays out of the picks
@@ -2380,6 +2416,7 @@ class StrataEngine:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
                         if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in self.batch_eos_ids):
+                            self._kvpool_release_solo(born)
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
@@ -2510,6 +2547,33 @@ class StrataEngine:
                                 note_progress()
                                 yield None
                     except ValueError as e:
+                        # --kv-pool: shared KV/VMM budget temporarily full across active slots. Release the slot and
+                        # control lock so active slots can finish/free memory, wait on slot_cv, and retry cleanly.
+                        if self._ctl_erred and "kvpool full" in str(e) and left >= 1 and not cancel.is_set():
+                            btrace("kvpool full; queueing admission:", e)
+                            self.slot_live[slot] = None
+                            self.slot_held[slot] = []
+                            phase = "none"
+                            self._ctl_erred = False
+                            with self.slot_cv:
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.slot_cv.notify_all()
+                            slot = None
+                            self.ctl.release()
+                            holding = False
+                            with self.kvpool_cv:
+                                self.kvpool_cv.wait(timeout=0.5)
+                            yield None
+                            if cancel.is_set():
+                                return
+                            deadline = getattr(cancel, "_strata_queue_deadline", None)
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later") from e
+                            holding = yield from self._take_control(cancel, len(prompt))
+                            if not holding:
+                                return
+                            continue
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
                         # for a moment (busy here too), and wait for another one - never a 400 for the conversation.
@@ -2595,6 +2659,29 @@ class StrataEngine:
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
+                        if (f[3:4] == ["preempt"] and not cancel.is_set() and len(out) < int(max_new)
+                                and not (out and out[-1] in self.batch_eos_ids)):
+                            # --kv-pool decode-time preemption: engine freed this slot's KV/VMM cleanly;
+                            # transparently re-queue and continue from ids + out without losing or corrupting tokens.
+                            self.kv_pool_preemptions = getattr(self, "kv_pool_preemptions", 0) + 1
+                            carry_leg(carry, self.last)
+                            self.slot_held[slot] = []
+                            self.slot_live[slot] = None
+                            self.slot_used[slot] = time.time()
+                            with self.slot_cv:
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.slot_cv.notify_all()
+                            slot, gen0 = None, None
+                            if reused0 is None:
+                                reused0 = (self.last or {}).get("reused")
+                            prompt, left = list(ids) + out, int(max_new) - len(out)
+                            btrace("kvpool preempted; re-queueing continuation")
+                            with self.kvpool_cv:
+                                self.kvpool_cv.notify_all()
+                                self.kvpool_cv.wait(timeout=0.5)
+                            yield None
+                            break
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.batch_eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
@@ -2613,6 +2700,7 @@ class StrataEngine:
                             solo_again += 1
                             btrace("back to the solo path")
                             break
+                        self._kvpool_release_slot(born, slot)
                         return
         finally:
             # a consumer that left early (or an error): keep the engine and this server in step
@@ -2627,6 +2715,8 @@ class StrataEngine:
                     self._send_for(born, "STOP")
                     if self._drain_control("DONE", born=born, lines_q=lines_q) is None and self.gen == born and self.alive():
                         undrained = "DONE"
+                    else:
+                        self._kvpool_release_solo(born)
                 elif phase == "admit":
                     if len(out) == adm_from:            # still reading the prompt (no admission token yet): abort the read
                         self._send_for(born, "STOP")
@@ -2692,6 +2782,7 @@ class StrataEngine:
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
+                    self._kvpool_release_slot(born, slot)
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)
@@ -3016,6 +3107,12 @@ class StrataEngine:
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
+            if getattr(self, "kv_pool", False) and self.proc is proc0 and self.proc is not None:
+                try:
+                    self.proc.stdin.write("FREE\n")
+                    self.proc.stdin.flush()
+                except (OSError, ValueError):
+                    pass
 
     @staticmethod
     def _swallow_trailing_done(lines_q, wait: float = 0.3) -> None:
@@ -3957,12 +4054,19 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             print(f"[strata] drafting: DFlash2 alone ({' '.join(decision.flags[:2])}, --draft-conf {args[args.index('--draft-conf') + 1] if '--draft-conf' in args else '-'})", flush=True)
         if decision.vocab:                                   # log only (a support log shows which draft vocabulary was used and why)
             print(f"[strata] drafting: {decision.vocab}", flush=True)
+    if cfg.get("kv_pool") and "--kv-pool" not in args:
+        args = [*args, "--kv-pool"]
+    if cfg.get("kv_pool_tokens") and "--kv-pool-tokens" not in args:
+        args = [*args, "--kv-pool-tokens", str(int(cfg["kv_pool_tokens"]))]
     # A card that is short of VRAM for this start (a single request on a small card, or "parallel" 2 or more, every request slot a session of its own) gets work moved off
     # the GPU, never a smaller context and never fewer requests (owner, 2026-11-02): a smaller KV window on CUDA, a smaller prompt chunk and reserve on Arc, and the
     # engine sizes the rest; one plain note says it is slower (strata_control/vram_fit.py fit_start).  The person's own values are kept.  Nothing changes without one
     # card's memory, or on a layer split.
     try:
-        args, fit_parallel, fit_note = vram_fit.fit_start(cfg, args, drafting_vram_mib(cfg, backend, archs), backend)
+        if "--kv-pool" in args:
+            fit_parallel, fit_note = None, ""
+        else:
+            args, fit_parallel, fit_note = vram_fit.fit_start(cfg, args, drafting_vram_mib(cfg, backend, archs), backend)
     except Exception:                                        # noqa: BLE001 - an estimate that fails decides nothing; the engine still refuses what does not fit
         fit_parallel, fit_note = None, ""
     if fit_note and announce:                                # (announce=False builds the arguments without any line)
@@ -9483,7 +9587,7 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
     if backend not in (None, "cuda", "hip"):
         return False
     args = [str(a) for a in (cfg.get("args") or [])]
-    if len(gpu_list(cfg)) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
+    if len(gpu_list(cfg)) > 1 or (parallel_slots(cfg) and not (cfg.get("kv_pool") or "--kv-pool" in args)) or any(a in args for a in _ON_DEMAND_NOT_WITH):
         return False
     name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
     if backend == "hip":       # AMD: the HIP reader, with the CPU reader setup wrote beside it to read when the card has no room

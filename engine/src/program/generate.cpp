@@ -13759,7 +13759,7 @@ int main(int argc, char** argv) {
             dland.first = first;
             dland.flushed = -1;
             for (auto& r : dland.reached) r = -1;
-            for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2.tap_layers(), first, 2048);
+            for (int k = 0; k < n_stages; ++k) df2_stage_prefill(k).set_taps(df2.tap_layers(), first, 2048, o.draft_tap_block);
         };
 #endif
         if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
@@ -20362,7 +20362,7 @@ int main(int argc, char** argv) {
                                          "from a session file, or its log was evicted): it drafts poorly for the first rounds (the answers are the same)\n",
                                  (long long) std::max<int64_t>(df2.last_missing, 1));
                 if (multi_gpu) df2_stage_prompt_taps_begin(std::max<int64_t>(0, n - 2047));
-                else sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048);
+                else sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048, o.draft_tap_block);
             }
 #endif
             const int64_t read_from = reread_to > 0 ? 0 : resume;
@@ -20649,6 +20649,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
                     if (use_df2) {
                         const float* tp = df2_win_taps((int) T, e);
+                        if (tp != nullptr) df2_tap_dump(tp, T, q, (int64_t) df2.tap_layers().size() * g.n_embd);   // (STRATA_DF2_TAP_DUMP: the windows' prompt taps too, to compare with the batched read's)
                         if (tp == nullptr || !df2.context(tp, T, q, e)) return false;
                         df2.note_rows(win.data(), T, q);
                     }
@@ -22103,6 +22104,7 @@ int main(int argc, char** argv) {
                 return true;
             };
             const int64_t rounds_at_start = rounds;
+            int64_t win_cnt[17] = {};   // STRATA_DRAFT_LOG: this request's decode windows by width
             for (int64_t i = 0; i < p; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
             // #4590: where the penalty window may start in `consumed` (see pen_prompt above): the end of the prompt without its
             // last token, which joins the window as the fed-back head `x`.
@@ -23426,6 +23428,7 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+                ++win_cnt[T < 16 ? T : 16];
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -23575,10 +23578,14 @@ int main(int argc, char** argv) {
                 b.tps[w] = b.n[w] == 0 ? tps : 0.65 * b.tps[w] + 0.35 * tps;
                 ++b.n[w];
             }
-            if (draft_log && use_df2)
-                std::fprintf(stderr, "strata draft: request %lld drafter=%s window<=%d tokens=%lld rounds=%lld decode_ms=%.1f keep_ms=%.1f (%.3f per round)\n",
+            if (draft_log && (use_df2 || use_mtp)) {
+                std::fprintf(stderr, "strata draft: request %lld drafter=%s window<=%d tokens=%lld rounds=%lld decode_ms=%.1f keep_ms=%.1f (%.3f per round); windows by width:",
                              (long long) ++draft_req_count, req_df2 ? "dflash2" : "mtp", S_mtp, (long long) produced_n, (long long) (rounds - rounds_at_start),
                              decode_ms, keep_ms, rounds > rounds_at_start ? keep_ms / (double) (rounds - rounds_at_start) : 0.0);
+                for (int w = 1; w <= 16; ++w)
+                    if (win_cnt[w] > 0) std::fprintf(stderr, " T%d:%lld", w, (long long) win_cnt[w]);
+                std::fputc(10, stderr);
+            }
             // --draft-costs: at a request's end, a learning stretch that is long enough becomes this machine's table (from the next request
             // on); one that looks disturbed (a load beside the engine, a stall) is dropped and learned again
             if (dc_learning && policy.learning()) {
@@ -24495,7 +24502,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
-            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048, o.draft_tap_block);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
         }
 #endif

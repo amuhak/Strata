@@ -914,6 +914,43 @@ def custom_tap(cfg: dict[str, Any] | None) -> str | None:
     return text if text in TAP_STYLES else None
 
 
+#: More options of a config-named pack, all off unless written (``"dflash2": {...}``): ``"both": true`` keeps the MTP layer too and starts the engine with
+#: ``--draft auto`` (both drafters stay loaded and current, each request picks one: ``--draft-rule``), ``"rule"``: df2 | mtp | learn (``--draft-rule``; the engine's
+#: default is df2), ``"mtp_spec"``: the MTP's own window with ``both`` (``--draft-mtp-spec``, 2 when not given), ``"cap"``: ``--draft-cap`` (the widest verify window),
+#: ``"conf"``: ``--draft-conf`` (the chance floor the window ends at).  A ``--spec`` / ``--draft-conf`` / ``--draft-cap`` in ``user_args`` still wins.
+AUTO_RULES = ("df2", "mtp", "learn")
+
+
+def custom_options(cfg: dict[str, Any] | None) -> dict[str, Any]:
+    """The extra options of a config-named pack (see AUTO_RULES), normalized: only keys with a usable value are in the result.  {} for a config that names
+    no pack of its own (these options are for that one: the pinned flows never read them)."""
+    if not isinstance(cfg, dict) or custom_pack(cfg) is None:
+        return {}
+    block = cfg.get("dflash2")
+    if not isinstance(block, dict):
+        return {}
+    out: dict[str, Any] = {}
+    if block.get("both") is True:
+        out["both"] = True
+    rule = str(block.get("rule") or "").strip().lower()
+    if rule in AUTO_RULES:
+        out["rule"] = rule
+    for key in ("mtp_spec", "cap"):
+        try:
+            n = int(block.get(key))
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n <= 16 and not isinstance(block.get(key), bool):
+            out[key] = n
+    try:
+        conf = float(block.get("conf"))
+    except (TypeError, ValueError):
+        conf = None
+    if conf is not None and 0.0 <= conf <= 1.0 and not isinstance(block.get("conf"), bool):
+        out["conf"] = conf
+    return out
+
+
 _PACK_MAGIC = b"DF2P"             # tools/dflash2_pack.py: "DF2P", u32 version 1, u32 index length, the index, then the tensors
 _PACK_INDEX_MAX = 4 << 20         # an index of 81 tensors is ~9 KB; anything past a few MiB is not this format
 
@@ -1979,16 +2016,39 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         if cfg.get("drafting") is not None and normalize(cfg.get("drafting")) != "off" and cfg.get("mtp") is False:
             cfg["mtp"] = True                                 # an explicit drafter choice overrides an older "mtp": false
     else:
-        base = strip_mtp_flags(strip_draft_flags(args))
+        opts = custom_options(cfg)
+        both = bool(opts.get("both")) and mtp_here is not False and form != FORM_NONE         # --draft auto: the MTP layer stays loaded beside DFlash2
+        base = strip_draft_flags(args) if both else strip_mtp_flags(strip_draft_flags(args))
         vocab, vocab_line = auto_vocab(cfg, args, vocab, form, data_dir, pack=named_pack)         # the person's own choice, else the computer's language, else the default
         decision.vocab = vocab_line
         flags = list(engine_flags(pack, vocab, form, tap=tap))
+        if both:
+            i = flags.index("--draft")
+            flags[i + 1] = "auto"
+            j = flags.index("--draft-fallback")
+            del flags[j:j + 2]                                  # (--draft auto keeps both drafters: --draft-fallback none is for --draft dflash2)
+            for vflag in ("--mtp-draft-vocab", "--mtp"):
+                if vflag in flags and vflag in base:             # the start's own MTP options already name the vocabulary
+                    k = flags.index(vflag)
+                    del flags[k:k + 2]
+            flags += ["--draft-mtp-spec", str(opts.get("mtp_spec", 2))]
+            if "rule" in opts:
+                flags += ["--draft-rule", opts["rule"]]
+        if "cap" in opts:
+            flags += ["--draft-cap", str(opts["cap"])]
+        for own in ("--draft-cap", "--draft-rule", "--draft-mtp-spec"):   # the person's own value (user_args) replaces the config option's (strip_draft_flags took it out of base)
+            mine_value = _flag_value(mine, own)
+            if mine_value is not None:
+                if own in flags:
+                    k = flags.index(own)
+                    del flags[k:k + 2]
+                flags += [own, mine_value]
         kept_conf = _flag_value(mine, "--draft-conf")
         tuned_conf = tuned_conf_for(backend, name) if Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned else None     # Metal: the conf the tuned pack was measured with; CUDA / HIP: None, the backend's own conf stays
         held = slots_of(base, vram_mib)
         tuned_here = Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned
         card_conf = big_blackwell_conf_for(backend, name, archs, vram_mib, held) if tuned_here else None      # large-VRAM Blackwell, IQ3_S, tuned pack: the measured 0.55; Strix keeps 0.35 and only widens the window
-        flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{tuned_conf if tuned_conf is not None else card_conf if card_conf is not None else conf_for(backend, held):g}"
+        flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{opts['conf']:g}" if "conf" in opts else f"{tuned_conf if tuned_conf is not None else card_conf if card_conf is not None else conf_for(backend, held):g}"
         flags[flags.index("--spec") + 1] = str(window_for(backend, archs, vram_mib, held))
         if _flag_value(mine, "--spec") is None:
             base = _without_flag(base, "--spec")              # the DFlash2 window; the person's own --spec stays
@@ -2077,6 +2137,8 @@ def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str
     if ("--draft", "dfly") in zip(items, items[1:]):
         disabled = ("--draft-max", "0") in zip(items, items[1:])
         return {"drafting": "off" if disabled else "dfly", "drafting_note": ""}
+    if ("--draft", "auto") in zip(items, items[1:]) and "--mtp" in items:     # a config-named pack with "both": both drafters loaded, each request picks one
+        return {"drafting": "auto", "drafting_note": ""}
     asked_dflash2 = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dflash2" for i in range(len(items)))
     asked_dspark = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dspark" for i in range(len(items)))
     fell_back = fallback_note(log_text) if asked_dflash2 else ""

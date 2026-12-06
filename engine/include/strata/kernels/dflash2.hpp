@@ -46,6 +46,16 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 
+/// The same for another K/V geometry (CUDA sm_80+ only; `df2_attention` is the 8 x 4 one): `kv_heads` K/V heads with `gqa` query heads each, 8 rows -> gqa * 8 queries
+/// a K/V head.  Supported: (8, 4) and (2, 8) (the Qwen4-35B-A3B drafter: 16 query heads, hidden 2048).  q: [8][kv_heads * gqa][128], kblk / vblk: [8][kv_heads][128],
+/// rings [kv_heads][ring_slots][128], `part`: [df2_attn_max_chunks][kv_heads][gqa * 8][130] floats, the output rows (kv_heads * gqa * 128 wide) planar-quantized.
+void df2_attention_g(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                     int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch, int kv_heads, int gqa);
+/// Chunks of `part` the geometry uses (17 for 8 x 4; the partial blocks of the 2 x 8 one hold 64 keys).
+int df2_attn_max_chunks(int kv_heads, int gqa);
+/// Whether df2_attention_g runs this geometry on this build / card.
+bool df2_attention_geometry_ok(int kv_heads, int gqa);
+
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
 /// xq is int8 [col][n_in] (8 columns of n_in bytes), xd float [col][n_in / 32].  Up to 3 matrices that share the input run in one launch; y (matrix i)

@@ -167,6 +167,70 @@ class TheConfigsOwnPack(Base):
         self.assertEqual(self.flag(cfg["args"], "--draft-model"), str(path))
 
 
+class TheConfigsDrafterOptions(Base):
+    """``"both"`` (--draft auto: the MTP layer stays loaded), ``"rule"``, ``"mtp_spec"``, ``"cap"``, ``"conf"`` of a config-named pack: off unless written."""
+
+    def test_the_options_are_read_only_for_a_named_pack(self):
+        path = self.pack()
+        self.assertEqual(drafting.custom_options({"dflash2": {"both": True, "rule": "learn"}}), {}, "no pack named: the pinned flows never read them")
+        self.assertEqual(drafting.custom_options({"dflash2": {"pack": str(path)}}), {})
+        got = drafting.custom_options({"dflash2": {"pack": str(path), "both": True, "rule": "Learn", "mtp_spec": 3, "cap": 8, "conf": 0.5}})
+        self.assertEqual(got, {"both": True, "rule": "learn", "mtp_spec": 3, "cap": 8, "conf": 0.5})
+        junk = drafting.custom_options({"dflash2": {"pack": str(path), "both": "yes", "rule": "fastest", "mtp_spec": 99, "cap": True, "conf": 3}})
+        self.assertEqual(junk, {})
+
+    def test_no_options_keeps_the_solo_flags_byte_for_byte(self):
+        path = self.pack()
+        plain = self.cfg(drafting="dflash2", dflash2={"pack": str(path), "tap": "block-input"})
+        self.apply(plain)
+        again = self.cfg(drafting="dflash2", dflash2={"pack": str(path), "tap": "block-input", "both": False})
+        self.apply(again)
+        self.assertEqual(plain["args"], again["args"])
+        self.assertNotIn("--mtp", plain["args"])
+        self.assertNotIn("--draft-cap", plain["args"])
+
+    def test_cap_and_conf_go_with_the_solo_flags(self):
+        path = self.pack()
+        cfg = self.cfg(drafting="dflash2", dflash2={"pack": str(path), "cap": 8, "conf": 0.5})
+        self.apply(cfg)
+        self.assertEqual(self.flag(cfg["args"], "--draft-cap"), "8")
+        self.assertEqual(self.flag(cfg["args"], "--draft-conf"), "0.5")
+        self.assertEqual(self.flag(cfg["args"], "--draft"), "dflash2")
+
+    def test_user_args_still_win_over_the_options(self):
+        path = self.pack()
+        cfg = self.cfg(drafting="dflash2", dflash2={"pack": str(path), "cap": 8, "conf": 0.5}, user_args=["--draft-conf", "0.8", "--draft-cap", "6"])
+        user_args.apply(cfg)
+        self.apply(cfg)
+        self.assertEqual(self.flag(cfg["args"], "--draft-conf"), "0.8")
+        self.assertEqual(self.flag(cfg["args"], "--draft-cap"), "6")
+
+    def test_both_starts_draft_auto_with_the_mtp_kept(self):
+        path = self.pack()
+        cfg = self.cfg(drafting="dflash2", dflash2={"pack": str(path), "tap": "block-input", "both": True, "rule": "learn", "cap": 8})
+        decision = self.apply(cfg)
+        self.assertEqual(decision.drafter, "dflash2")
+        args = cfg["args"]
+        self.assertEqual(self.flag(args, "--draft"), "auto")
+        self.assertNotIn("--draft-fallback", args, "--draft auto keeps both drafters")
+        self.assertEqual(self.flag(args, "--mtp"), str(self.data / "mtp" / "rt"), "the MTP layer stays")
+        self.assertEqual(self.flag(args, "--draft-model"), str(path))
+        self.assertEqual(self.flag(args, "--draft-rule"), "learn")
+        self.assertEqual(self.flag(args, "--draft-mtp-spec"), "2")
+        self.assertEqual(self.flag(args, "--draft-cap"), "8")
+        self.assertEqual(self.flag(args, "--draft-tap"), "block-input")
+        self.assertEqual(args.count("--spec"), 1)
+        self.assertEqual(args.count("--mtp-draft-vocab"), 1)
+        self.assertEqual(drafting.engine_info(args)["drafting"], "auto")
+
+    def test_both_without_the_mtp_layer_is_the_solo_start(self):
+        path = self.pack()
+        cfg = self.cfg(drafting="dflash2", dflash2={"pack": str(path), "both": True})
+        (self.data / "mtp" / "rt" / "experts.bin").unlink()
+        self.apply(cfg)
+        self.assertEqual(self.flag(cfg["args"], "--draft"), "dflash2")
+        self.assertNotIn("--mtp", cfg["args"])
+
 class ThePinnedFlowIsUnchanged(Base):
     def put_stock(self):
         (self.data / "dflash2" / drafting.PACK_NAME).write_bytes(b"s" * (2 << 20))

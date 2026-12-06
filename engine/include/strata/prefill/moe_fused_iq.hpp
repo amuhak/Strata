@@ -76,4 +76,8 @@ int staged_blob_fallbacks();
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream);
 
+/// STRATA_PF_MOE_CHECK=1 (CUDA diagnostic): after an experts_native launch, recompute a few experts' routed rows the dequantize-to-FP16 way and print the relative error of `dm`'s rows.
+bool check_wanted();
+void check_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const int32_t* src, const void* x16, const float* dm, int layer, void* stream);
+
 }  // namespace strata::prefill::fused

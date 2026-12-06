@@ -196,6 +196,8 @@ void quantize_act_native(const float*, int64_t, int64_t, void*, void*) {}
 void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
                     float*, void*) {}
 bool native_wide() { return false; }
+bool check_wanted() { return false; }
+void check_native(const Batch&, const NativeGeom&, int, int64_t, const void*, const int32_t*, const void*, const float*, int, void*) {}
 #if !defined(STRATA_GPU_METAL)   // (the Metal engine has its own want_dm_f16: metal/src/engine/stubs_prompt_f16.cpp)
 void want_dm_f16(bool) {}   // STRATA_PF_DM16: prefill.cpp calls these; moe_fused_iq.cu is not built here
 #endif
@@ -5839,6 +5841,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 } else {
                                     fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
                                                           m.Dm, m.cs);
+                                    if (fused::check_wanted() && !had_gu && !had_d)   // STRATA_PF_MOE_CHECK=1 (diagnostic): a few experts' rows against the FP16 path's arithmetic
+                                        fused::check_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.src_dev, m.mixed_h, m.Dm, (int) l, m.cs);
                                 }
                                 dm16_used = fused::dm_f16_used();
                                 p1a_layer = p1a_layer || fused::p1a_used();

@@ -39,6 +39,8 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cmath>
+#include "strata/kernels/iq_kernels.hpp"
 
 #include "strata/quant/types.hpp"   // the type ids (GGUF's numbers, the same as ggml's): Strata's own table, no ggml.h
 
@@ -208,7 +210,7 @@ __host__ __device__ constexpr bool sw_on(int t, bool gu) {
     // (the K-quant downs: Q5_K / Q6_K rows of 256-value super-blocks, i.e. a K that is a multiple of 256 - Qwen3.6's n_ff 512; the Flash-Next geometry (640) has none; the K-quant gate/up Q4_K / Q5_K:
     // their K is the model width, 2,560 / 2,048 = 10 / 8 super-blocks)
     return gu ? (t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS || t == T_Q8_0 || t == T_Q6_K || t == T_Q4_K || t == T_Q5_K)
-              : (t == T_IQ4_NL || t == T_Q8_0 || t == T_Q5_0 || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0));
+              : (t == T_IQ4_NL || t == T_Q8_0 || t == T_Q5_0 || ((t == T_Q4_K || t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0));
 #endif
 }
 __host__ __device__ constexpr bool sw_inst(int t, bool gu, int ww, int nt, bool f16) { return sw_on(t, gu) && ww == 2 && nt == THREADS && !f16; }
@@ -217,7 +219,7 @@ __host__ __device__ constexpr bool sw_b32(int t) { return t == T_IQ4_NL || t == 
 // the gate/up formats whose block spans 256 values (the kernel's GU256: one block per four stages)
 // (a K-quant down with K a multiple of 256 walks its super-blocks the same way: Q5_K / Q6_K)
 __host__ __device__ constexpr bool sw_gu256(int t, bool gu) {
-    return (gu || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0)) && t != T_Q2_0 && t != T_Q8_0 && t != T_NVFP4 && !is_tq(t);
+    return (gu || ((t == T_Q4_K || t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0)) && t != T_Q2_0 && t != T_Q8_0 && t != T_NVFP4 && !is_tq(t);
 }
 // stages a slot: a whole 256-value block (gate/up i-quants), else two (four 32-value blocks; the Q6_K gate/up and the Q5_K / Q6_K downs: half a super-block)
 __host__ __device__ constexpr int sw_spb(int t, bool gu) { return sw_gu256(t, gu) && t != T_Q6_K && t != T_Q5_K ? 4 : 2; }
@@ -1372,8 +1374,8 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                             continue;
                         }
                     }
-                    if constexpr (has_min(WT)) {
-                        // (K-quant gate/up, STRATA_PF_FUSED_KQ=1, CUDA) the down formats with a minimum (Q5_1) read the codes' sum
+                    if constexpr (has_min(WT) || WT == T_IQ4_XS) {
+                        // (K-quant gate/up, STRATA_PF_FUSED_KQ=1, CUDA; and the IQ4_XS gate/up, whose Q4_K down STRATA_PF_MOE_FUSED takes) the down formats with a minimum (Q5_1, Q4_K) read the codes' sum
                         // per 32 values from the H block's spare bytes 72-79, as quant_act_nat_kernel writes them for the
                         // activations and HIP's native_w11_kernel for H: the same codes, summed over the warp's 32 features
                         int code[4], cs = 0;
@@ -2708,6 +2710,8 @@ struct DevInfo {
     int occ_kq = 1;     // their blocks per multiprocessor (their own, as occ_q50)
     bool kq8 = false;   // with kq: the Q8_0 down kernels are set up too (A2; UD-Q4_K_XL's five Q8_0-down layers)
     int occ_kq8 = 1;
+    bool q4kd = false;  // STRATA_PF_MOE_FUSED: the Q4_K down kernels (behind an IQ4_XS gate/up: UD-IQ4_XS's Qwen4 layers) are set up (native_supported takes only that pair)
+    int occ_q4kd = 1;   // their blocks per multiprocessor (their own)
     bool q8d = false;   // sm_80+ with STRATA_PF_FUSED_Q8D=1: the same Q8_0 down kernels behind an i-quant gate/up (opt-in, phase 4; their occupancy is occ_kq8)
     bool q8gu = false;  // sm_80+ with STRATA_PF_FUSED_Q8GU=1: the Q8_0 gate/up kernels, and the Q8_0 down ones behind them (opt-in, phase 4)
     int occ_q8gu = 1;   // the Q8_0 gate/up kernels' blocks per multiprocessor (the down keeps occ_kq8)
@@ -2795,6 +2799,16 @@ template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false> bool setup
     return true;
 }
 template <int T, bool GU> bool setup_one(int& occ) { return setup_ww<T, GU, 4>(occ) && setup_ww<T, GU, 2>(occ); }
+// STRATA_PF_MOE_FUSED: the fused int8 prompt experts for the IQ4_XS gate/up + Q4_K down pair (UD-IQ4_XS Qwen4-35B-A3B), instead of the per-chunk dequantize-to-FP16 + cuBLAS path.
+// "0" off; "1" on; unset: kMoeFusedDefault.
+constexpr bool kMoeFusedDefault = true;
+bool moe_fused_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_MOE_FUSED");
+        return v == nullptr || v[0] == '\0' ? kMoeFusedDefault : v[0] != '0';
+    }();
+    return on;
+}
 // Turing: one i-quant instance pair.  The 128-row (WW 2) instance must fit and be set up; the 64-row one (WW 4: 256 weight rows, about 6 KB more shared memory) only if it fits 64 KB too.
 // A format not in kT75Formats is left out.  A failed WW 2 set-up leaves occ as it was.
 template <int T, bool GU> void t75_setup(DevInfo& d, int& occ) {
@@ -3002,6 +3016,9 @@ const DevInfo& dev_info() {
         // its own occupancy, and a failed setup leaves those layers on MMQ
         if (int o5 = 1 << 20; setup_one<T_Q8_0, false>(o5)) { d.kq8 = true; d.occ_kq8 = o5; }
     }
+    // The Q4_K down behind an IQ4_XS gate/up (UD-IQ4_XS of Qwen4-35B-A3B: gate/up IQ4_XS 512 x 2048, down Q4_K 2048 x 512 = two 256-value super-blocks a row, KQD256's walk): its own
+    // instances and occupancy.  The down reads the code sums H's spare bytes hold (has_min), which the IQ4_XS gate/up epilogue writes (native_kernel's `WT == T_IQ4_XS` branch).  STRATA_PF_MOE_FUSED=0 leaves it off.
+    if (int oq = 1 << 20; D_ROWS_K % 256 == 0 && d.ok && moe_fused_on() && setup_one<T_Q4_K, false>(oq)) { d.q4kd = true; d.occ_q4kd = oq; }   // (K a multiple of 256: the super-block walk)
     // STRATA_PF_FUSED_Q8D=1 (opt-in on CUDA, off by default): the Q8_0 down behind an i-quant gate/up on the same Q8_0 down instances as
     // A2's.  The Q8_0 down reads no code sums (has_min is false), so the i-quant gate/up epilogue's H feeds it unchanged.  The occupancy is
     // the one A2 found for the same instances (occ_kq8); a failed setup leaves those layers on MMQ.
@@ -3243,6 +3260,7 @@ bool d_covered_on(int t, const DevInfo& d) {
 #else
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
     if (t == T_Q5_1) return d.kq;    // STRATA_PF_FUSED_KQ=1 (behind a K-quant gate/up only: native_supported)
+    if (t == T_Q4_K) return d.q4kd;  // STRATA_PF_MOE_FUSED (behind an IQ4_XS gate/up only: native_supported)
     if (t == T_TQK7 || t == T_TQ2_T) return d.tq;   // STRATA_PF_FUSED_TQ=1 (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.nvfp4;               // (behind an NVFP4 gate/up only: native_supported)
     if (t == T_Q8_0) return d.kq8 || d.q8d || d.q8gu || d.q6k;   // STRATA_PF_FUSED_KQ=1, A2 (behind a K-quant gate/up), STRATA_PF_FUSED_Q8D=1 (behind an i-quant one), _Q8GU=1 (behind a Q8_0 one) or _Q6K=1 (behind a Q6_K one): native_supported
@@ -3473,6 +3491,11 @@ bool native_supported(int gu_type, int d_type) {
     // its other 43 layers follow their own rule).  Not behind the Q2_0 gate/up of STRATA_PF_FUSED_Q2N, not with the NT = 256 /
     // warp-specialized opt-ins (no Q8_0 form): MMQ.
     // A Q8_0 gate/up (phase 4, opt-in STRATA_PF_FUSED_Q8GU=1; gu_covered checked q8gu above): with a Q8_0 down only, same conditions.
+    // A Q4_K down (STRATA_PF_MOE_FUSED): behind an IQ4_XS gate/up only (the epilogue that writes the code sums its minimum term reads); any other gate/up keeps its path.
+    if (d_type == T_Q4_K) {
+        const DevInfo& d = dev_info();
+        return gu_type == T_IQ4_XS && d.ok && d.q4kd && !d.t75 && d.occ_nt <= 0 && !d.ws;
+    }
     if (gu_type == T_Q8_0) {
         const DevInfo& d = dev_info();
         return d_type == T_Q8_0 && d.ok && d.q8gu && d.occ_nt <= 0 && !d.ws;
@@ -3969,6 +3992,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     else if (g.d_type == T_Q5_0) {   // STRATA_PF_FUSED_Q50=1 (d_covered_on checked d.q50 above); its own occupancy
         const unsigned g_q = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_q50);
         launch<T_Q5_0, false>(ww, g_q, b, g, tb, ha, src, nullptr, dm, s);
+    } else if (g.d_type == T_Q4_K) {   // STRATA_PF_MOE_FUSED (d_covered_on checked d.q4kd above); its own occupancy
+        const unsigned gq = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_q4kd);
+        launch<T_Q4_K, false>(ww, gq, b, g, tb, ha, src, nullptr, dm, s);
     } else if (g.d_type == T_Q8_0) {   // STRATA_PF_FUSED_Q8D=1 (d_covered_on checked d.q8d above); A2's instances and occupancy
         const unsigned g8 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq8);
         launch<T_Q8_0, false>(ww, g8, b, g, tb, ha, src, nullptr, dm, s);
@@ -4027,5 +4053,94 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     else launch<T_IQ4_NL, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s);
     ck(cudaGetLastError(), "experts_native (NT = 256)");
 }
+
+// ---- STRATA_PF_MOE_CHECK=1 (a diagnostic, CUDA): after each fused launch of a layer, a few experts' routed rows are recomputed the way the dequantize-to-FP16 + cuBLAS path does it
+// (FP16 weights from iq_dequant_gu_f16 / iq_dequant_f16, the layer's FP16 input rows, FP32 accumulation, SwiGLU in FP32 rounded to FP16 as H, FP32 down) and compared with the
+// kernels' down rows in `dm`: one line a layer and chunk on stderr, "prefill moe check: layer L chunk-rows N: rel L2 mean .. max .., max|d|/rms ..".
+#if !defined(__HIPCC__)
+bool check_wanted() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_MOE_CHECK"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+namespace {
+__global__ void ref_rows_kernel(const __half* __restrict__ gu16, const __half* __restrict__ d16, const __half* __restrict__ x16, const int32_t* __restrict__ tok,
+                                float* __restrict__ out) {
+    __shared__ float xs[GU_ROWS_K];
+    __shared__ float hs[D_ROWS_K];
+    const int r = blockIdx.x;
+    for (int k = threadIdx.x; k < GU_ROWS_K; k += blockDim.x) xs[k] = __half2float(x16[(size_t) tok[r] * GU_ROWS_K + k]);
+    __syncthreads();
+    for (int j = threadIdx.x; j < D_ROWS_K; j += blockDim.x) {
+        const __half* g = gu16 + (size_t) (2 * j) * GU_ROWS_K;
+        const __half* u = gu16 + (size_t) (2 * j + 1) * GU_ROWS_K;
+        float ag = 0.0f, au = 0.0f;
+        for (int k = 0; k < GU_ROWS_K; ++k) { ag = fmaf(__half2float(g[k]), xs[k], ag); au = fmaf(__half2float(u[k]), xs[k], au); }
+        hs[j] = __half2float(__float2half_rn(ag / (1.0f + __expf(-ag)) * au));
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < D_ROWS_N; i += blockDim.x) {
+        const __half* w = d16 + (size_t) i * D_ROWS_K;
+        float a = 0.0f;
+        for (int j = 0; j < D_ROWS_K; ++j) a = fmaf(__half2float(w[j]), hs[j], a);
+        out[(size_t) r * D_ROWS_N + i] = a;
+    }
+}
+}  // namespace
+void check_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const int32_t* src, const void* x16, const float* dm, int layer, void* stream) {
+    (void) n;
+    constexpr int kExp = 3, kRows = 12;   // experts a launch, rows an expert
+    static __half *dq_gu = nullptr, *dq_d = nullptr;
+    static float* d_out = nullptr;
+    static int32_t* d_tok = nullptr;
+    if (dq_gu == nullptr) {
+        cudaMalloc(&dq_gu, (size_t) 2 * D_ROWS_K * GU_ROWS_K * 2);
+        cudaMalloc(&dq_d, (size_t) D_ROWS_N * D_ROWS_K * 2);
+        cudaMalloc(&d_out, (size_t) kRows * D_ROWS_N * 4);
+        cudaMalloc(&d_tok, kRows * 4);
+    }
+    cudaStream_t s = (cudaStream_t) stream;
+    cudaStreamSynchronize(s);
+    const Tables tb = tables(const_cast<void*>(scratch), n_expert);
+    std::vector<int32_t> off((size_t) n_expert + 1);
+    cudaMemcpy(off.data(), tb.off, off.size() * 4, cudaMemcpyDeviceToHost);
+    std::vector<int> cand;
+    for (int e = b.e0; e < b.e1; ++e) if (off[(size_t) e + 1] > off[(size_t) e]) cand.push_back(e);
+    static double s_sum = 0, s_max = 0, s_dmax = 0;
+    static long s_cnt = 0;
+    static int s_layer = -1;
+    if (s_layer != layer) { s_sum = s_max = s_dmax = 0; s_cnt = 0; s_layer = layer; }
+    for (int ci = 0; ci < kExp && !cand.empty(); ++ci) {
+        const int e = cand[(size_t) ((cand.size() * (2 * ci + 1)) / (2 * kExp))];
+        const uint8_t* blob = b.blob[e - b.e0];
+        const int cnt = off[(size_t) e + 1] - off[(size_t) e];
+        const int nr = std::min(kRows, cnt);
+        std::vector<int32_t> rows((size_t) nr), tok((size_t) nr);
+        for (int i = 0; i < nr; ++i) rows[(size_t) i] = off[(size_t) e] + (int) ((int64_t) i * cnt / nr);
+        for (int i = 0; i < nr; ++i) cudaMemcpy(&tok[(size_t) i], src + rows[(size_t) i], 4, cudaMemcpyDeviceToHost);
+        strata::kernels::iq_dequant_gu_f16(g.gu_type, blob, blob + g.up_off, D_ROWS_K, GU_ROWS_K, (uint16_t*) dq_gu, stream, nullptr);
+        strata::kernels::iq_dequant_f16(g.d_type, blob + g.down_off, (int64_t) D_ROWS_N * D_ROWS_K, (uint16_t*) dq_d, stream, nullptr);
+        cudaMemcpyAsync(d_tok, tok.data(), (size_t) nr * 4, cudaMemcpyHostToDevice, s);
+        ref_rows_kernel<<<nr, 256, 0, s>>>(dq_gu, dq_d, (const __half*) x16, d_tok, d_out);
+        std::vector<float> ref((size_t) nr * D_ROWS_N), got((size_t) D_ROWS_N);
+        cudaMemcpyAsync(ref.data(), d_out, ref.size() * 4, cudaMemcpyDeviceToHost, s);
+        cudaStreamSynchronize(s);
+        ck(cudaGetLastError(), "moe check reference");
+        for (int i = 0; i < nr; ++i) {
+            cudaMemcpy(got.data(), dm + (size_t) rows[(size_t) i] * kMoeEmbd, (size_t) D_ROWS_N * 4, cudaMemcpyDeviceToHost);
+            double e2 = 0, r2 = 0, dmax = 0;
+            for (int k = 0; k < D_ROWS_N; ++k) {
+                const double rv = ref[(size_t) i * D_ROWS_N + k], d = got[(size_t) k] - rv;
+                e2 += d * d; r2 += rv * rv; dmax = std::max(dmax, std::fabs(d));
+            }
+            const double rel = std::sqrt(e2 / std::max(r2, 1e-30)), rms = std::sqrt(r2 / D_ROWS_N);
+            s_sum += rel; s_max = std::max(s_max, rel); s_dmax = std::max(s_dmax, dmax / std::max(rms, 1e-30)); ++s_cnt;
+        }
+    }
+    std::fprintf(stderr, "prefill moe check: layer %d rows(sampled) %ld: rel L2 mean %.5f max %.5f, max|d|/rms %.4f\n", layer, s_cnt, s_cnt ? s_sum / s_cnt : 0.0, s_max, s_dmax);
+}
+#else
+bool check_wanted() { return false; }
+void check_native(const Batch&, const NativeGeom&, int, int64_t, const void*, const int32_t*, const void*, const float*, int, void*) {}
+#endif
 #endif
 }  // namespace strata::prefill::fused

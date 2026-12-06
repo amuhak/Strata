@@ -22103,6 +22103,7 @@ int main(int argc, char** argv) {
                 return true;
             };
             const int64_t rounds_at_start = rounds;
+            int64_t win_cnt[17] = {};   // STRATA_DRAFT_LOG: this request's decode windows by width
             for (int64_t i = 0; i < p; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
             // #4590: where the penalty window may start in `consumed` (see pen_prompt above): the end of the prompt without its
             // last token, which joins the window as the fed-back head `x`.
@@ -23426,6 +23427,7 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+                ++win_cnt[T < 16 ? T : 16];
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -23575,10 +23577,14 @@ int main(int argc, char** argv) {
                 b.tps[w] = b.n[w] == 0 ? tps : 0.65 * b.tps[w] + 0.35 * tps;
                 ++b.n[w];
             }
-            if (draft_log && use_df2)
-                std::fprintf(stderr, "strata draft: request %lld drafter=%s window<=%d tokens=%lld rounds=%lld decode_ms=%.1f keep_ms=%.1f (%.3f per round)\n",
+            if (draft_log && (use_df2 || use_mtp)) {
+                std::fprintf(stderr, "strata draft: request %lld drafter=%s window<=%d tokens=%lld rounds=%lld decode_ms=%.1f keep_ms=%.1f (%.3f per round); windows by width:",
                              (long long) ++draft_req_count, req_df2 ? "dflash2" : "mtp", S_mtp, (long long) produced_n, (long long) (rounds - rounds_at_start),
                              decode_ms, keep_ms, rounds > rounds_at_start ? keep_ms / (double) (rounds - rounds_at_start) : 0.0);
+                for (int w = 1; w <= 16; ++w)
+                    if (win_cnt[w] > 0) std::fprintf(stderr, " T%d:%lld", w, (long long) win_cnt[w]);
+                std::fputc(10, stderr);
+            }
             // --draft-costs: at a request's end, a learning stretch that is long enough becomes this machine's table (from the next request
             // on); one that looks disturbed (a load beside the engine, a stall) is dropped and learned again
             if (dc_learning && policy.learning()) {

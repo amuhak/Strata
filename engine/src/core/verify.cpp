@@ -364,6 +364,14 @@ inline bool mk_front2_env() {
     static const bool on = [] { const char* e = std::getenv("STRATA_MK_FRONT2"); return e == nullptr || e[0] != '0'; }();
     return on;
 }
+inline bool verify_spin_env() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    static const bool on = [] { const char* e = std::getenv("STRATA_VERIFY_SPIN"); return e == nullptr || std::atoi(e) != 0; }();
+    return on;
+#else
+    return false;
+#endif
+}
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 // perf-3090 STRATA_GDN_FUSE (default on, =0 off): a GDN layer's conv + L2 + SiLU and its recurrence + output norm as one launch
 // (gdn_conv_step_norm_multi), for a window that keeps no state itself; bitwise the pair.  STRATA_GDN_QF (default on, =0 off): that launch
@@ -4277,8 +4285,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const int probe_idx = probe_on && !pre ? probe_count.fetch_add(1) : -1;
     const bool probe_this = probe_idx >= 0 && probe_idx < 12;
     Clock::time_point probe_t0 = Clock::now();
+    const bool spin_arm = !pre && verify_spin_env() && last_stage() && h_out_ != nullptr && (!nan_guard_on() || h_nf_ != nullptr) &&
+                          !head_bitplane_used_ && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t()) &&
+                          !prof_on_ && !(tap_on_ && tap_file_ != nullptr);
     if (!pre) {
         if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
+        if (spin_arm) {
+            for (int t = 0; t < T; ++t) ((volatile int32_t*) h_out_)[t] = -1;
+            if (nan_guard_on()) {
+                const int nf_n = T * strata::kernels::kNonfiniteBlocks;
+                for (int i = 0; i < nf_n; ++i) ((volatile uint32_t*) h_nf_)[i] = 0xFFFFFFFFu;
+            }
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         trace_ev("WINDOW", -1, -1, pos0 * 16 + T);
         ms_host += ms_since(t0);
@@ -4579,7 +4597,30 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
 #endif
     trace_ev("SYNC", -1, -1, 0);
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    cudaError_t se = cudaErrorNotReady;
+    if (spin_arm) {
+        const int nf_n = nan_guard_on() ? T * strata::kernels::kNonfiniteBlocks : 0;
+        const volatile int32_t* vo = h_out_;
+        const volatile uint32_t* vn = h_nf_;
+        uint32_t spins = 0;
+        for (;;) {
+            bool done = true;
+            for (int t = 0; t < T; ++t) { if (vo[t] < 0) { done = false; break; } }
+            if (done && nf_n > 0) {
+                for (int i = 0; i < nf_n; ++i) { if (vn[i] == 0xFFFFFFFFu) { done = false; break; } }
+            }
+            if (done) break;
+            strata_cpu_pause();
+            if ((++spins & 4095u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+        }
+        strata_load_fence();
+        for (int q_it = 0; q_it < 512; ++q_it) {
+            se = cudaStreamQuery(cs_);
+            if (se != cudaErrorNotReady) break;
+            strata_cpu_pause();
+        }
+    }
+    if (se == cudaErrorNotReady) se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
@@ -5768,6 +5809,14 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
+    if (verify_spin_env() && last_stage() && h_out_ != nullptr && (!nan_guard_on() || h_nf_ != nullptr) &&
+        !head_bitplane_used_ && !(head_ != nullptr && head_->loaded() && head_->is_split() && S <= head_->max_split_t()) && !prof_on_) {
+        for (int t = 0; t < S; ++t) ((volatile int32_t*) h_out_)[t] = -1;
+        if (nan_guard_on()) {
+            const int nf_n = S * strata::kernels::kNonfiniteBlocks;
+            for (int i = 0; i < nf_n; ++i) ((volatile uint32_t*) h_nf_)[i] = 0xFFFFFFFFu;
+        }
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = S;
     for (int t = 0; t < S; ++t) last_rows_[t] = rows[t];
@@ -5912,7 +5961,31 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    cudaError_t se = cudaErrorNotReady;
+    if (verify_spin_env() && last_stage() && h_out_ != nullptr && (!nan_guard_on() || h_nf_ != nullptr) &&
+        !head_bitplane_used_ && !(head_ != nullptr && head_->loaded() && head_->is_split() && S <= head_->max_split_t()) && !prof_on_) {
+        const int nf_n = nan_guard_on() ? S * strata::kernels::kNonfiniteBlocks : 0;
+        const volatile int32_t* vo = h_out_;
+        const volatile uint32_t* vn = h_nf_;
+        uint32_t spins = 0;
+        for (;;) {
+            bool done = true;
+            for (int t = 0; t < S; ++t) { if (vo[t] < 0) { done = false; break; } }
+            if (done && nf_n > 0) {
+                for (int i = 0; i < nf_n; ++i) { if (vn[i] == 0xFFFFFFFFu) { done = false; break; } }
+            }
+            if (done) break;
+            strata_cpu_pause();
+            if ((++spins & 4095u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+        }
+        strata_load_fence();
+        for (int q_it = 0; q_it < 512; ++q_it) {
+            se = cudaStreamQuery(cs_);
+            if (se != cudaErrorNotReady) break;
+            strata_cpu_pause();
+        }
+    }
+    if (se == cudaErrorNotReady) se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
     cudaStreamSynchronize(copy_);
     if (prof_on_) collect_profile();

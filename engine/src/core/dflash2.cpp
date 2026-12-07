@@ -4,6 +4,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/platform/cpu_relax.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -1232,7 +1233,40 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     const int n_new = launch_n_;
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    static const bool df2_spin = [] {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        const char* v = std::getenv("STRATA_DF2_SPIN");
+        return v == nullptr || std::atoi(v) != 0;
+#else
+        return false;
+#endif
+    }();
+    cudaError_t se = cudaErrorNotReady;
+    if (df2_spin && !prof_ && ndraft_ > 0 && h_out_ != nullptr) {
+        const volatile int32_t* vo = h_out_;
+        uint32_t spins = 0;
+        for (;;) {
+            bool done = true;
+            for (int i = 0; i < ndraft_; ++i) {
+                if (vo[i] < 0) { done = false; break; }
+            }
+            if (done) break;
+#if defined(_WIN32) || defined(__x86_64__)
+            strata_cpu_pause();
+#endif
+            if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+        }
+        strata_load_fence();
+        for (int q_it = 0; q_it < 512; ++q_it) {
+            se = cudaStreamQuery(cs_);
+            if (se != cudaErrorNotReady) break;
+#if defined(_WIN32) || defined(__x86_64__)
+            strata_cpu_pause();
+#endif
+        }
+    }
+    if (se == cudaErrorNotReady) se = cudaStreamSynchronize(cs_);
+    if (se != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(se); return false; }
     log_flush();
     for (int i = 0; i < kDrafts; ++i) {
         const bool made = i < ndraft_;

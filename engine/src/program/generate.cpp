@@ -17493,6 +17493,10 @@ int main(int argc, char** argv) {
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
             if (kv_pool_mgr.initialized() && stages.empty()) {
+                if (bs[(size_t) b].active) {
+                    e = "kvpool copy_from_slot: cannot transfer active slot";
+                    return false;
+                }
                 auto fail_invalidate = [&]() {
                     // transfer_owner fail_cleanup or any post-transfer failure leaves both owners' KV invalid:
                     // release both owners and clear all solo & slot bookkeeping so no later request reuses empty KV.
@@ -20063,6 +20067,7 @@ int main(int argc, char** argv) {
                     // (an active slot only where the drafter's rows come along or are not drafted from: the copy
                     // takes the main layers' cells, so the main drafter would keep another conversation's below it)
                     const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
+                                               !kv_pool_mgr.initialized() &&
                                                (!use_mtp || batch_mtp || admit_slot >= 0);
                     if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
                     if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {

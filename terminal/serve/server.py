@@ -1098,6 +1098,7 @@ class StrataEngine:
         self.kv_pool = bool(int(self.info.get("kv_pool") or 0))
         self.kv_pool_preemptions = 0
         self.kvpool_cv = threading.Condition()
+        self.kvpool_release_epoch = 0
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
@@ -1960,15 +1961,29 @@ class StrataEngine:
                 busy[slot] = False
                 releasing.discard(slot)
                 self.slot_cv.notify_all()
-            if getattr(self, "kv_pool", False) and hasattr(self, "kvpool_cv"):
-                with self.kvpool_cv:
-                    self.kvpool_cv.notify_all()
+            self._kvpool_notify()
         threading.Thread(target=wait, daemon=True).start()
 
     def _kvpool_notify(self) -> None:
         if getattr(self, "kv_pool", False) and hasattr(self, "kvpool_cv"):
             with self.kvpool_cv:
+                self.kvpool_release_epoch = getattr(self, "kvpool_release_epoch", 0) + 1
                 self.kvpool_cv.notify_all()
+
+    def _kvpool_wait_for_release(self, epoch0: int, born: int, cancel: threading.Event):
+        """Wait until another slot finishes/releases KV budget (or no other slots are busy),
+        yielding None every 0.5 s so disconnects and deadlines are honoured."""
+        while not cancel.is_set() and self.gen == born:
+            deadline = getattr(cancel, "_strata_queue_deadline", None)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+            with self.slot_cv:
+                others_busy = any(self.slot_busy)
+            with self.kvpool_cv:
+                if getattr(self, "kvpool_release_epoch", 0) != epoch0 or not others_busy:
+                    return
+                self.kvpool_cv.wait(timeout=0.5)
+            yield None
 
     def _kvpool_release_slot(self, born: int, slot: int | None) -> None:
         if not getattr(self, "kv_pool", False) or slot is None:
@@ -2570,6 +2585,8 @@ class StrataEngine:
                             self.slot_held[slot] = []
                             phase = "none"
                             self._ctl_erred = False
+                            with self.kvpool_cv:
+                                epoch0 = getattr(self, "kvpool_release_epoch", 0)
                             with self.slot_cv:
                                 self.slot_busy[slot] = False
                                 self.slot_claims.discard(slot)
@@ -2578,14 +2595,10 @@ class StrataEngine:
                             if holding:
                                 self.ctl.release()
                                 holding = False
-                            with self.kvpool_cv:
-                                self.kvpool_cv.wait(timeout=0.5)
+                            yield from self._kvpool_wait_for_release(epoch0, born, cancel)
                             yield None
                             if cancel.is_set():
                                 return
-                            deadline = getattr(cancel, "_strata_queue_deadline", None)
-                            if deadline is not None and time.monotonic() >= deadline:
-                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later") from e
                             holding = yield from self._take_control(cancel, len(prompt))
                             if not holding:
                                 return
@@ -2693,6 +2706,8 @@ class StrataEngine:
                             self.slot_held[slot] = []
                             self.slot_live[slot] = None
                             self.slot_used[slot] = time.time()
+                            with self.kvpool_cv:
+                                epoch0 = getattr(self, "kvpool_release_epoch", 0)
                             with self.slot_cv:
                                 self.slot_busy[slot] = False
                                 self.slot_claims.discard(slot)
@@ -2701,13 +2716,11 @@ class StrataEngine:
                             if reused0 is None:
                                 reused0 = (self.last or {}).get("reused")
                             prompt, left = list(ids) + out, int(max_new) - len(out)
-                            btrace("kvpool preempted; re-queueing continuation")
+                            btrace("kvpool preempted; waiting for slot release before re-queueing")
                             if holding:
                                 self.ctl.release()
                                 holding = False
-                            with self.kvpool_cv:
-                                self.kvpool_cv.notify_all()
-                                self.kvpool_cv.wait(timeout=0.5)
+                            yield from self._kvpool_wait_for_release(epoch0, born, cancel)
                             yield None
                             break
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)

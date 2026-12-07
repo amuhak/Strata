@@ -9,6 +9,7 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -242,5 +243,120 @@ inline bool kv_pool_enabled() { return kv_pool_active() != nullptr; }
 void kv_pool_set_init_context(int owner, bool batch_lean);
 int kv_pool_init_owner();
 bool kv_pool_init_lean();
+
+/// Preemption victim selection policy for --kv-pool decode-time growth.
+enum class KvPoolPreemptPolicy {
+    cheapest = 0,
+    lifo = 1,
+};
+
+struct KvPoolPreemptCandidate {
+    int slot = -1;
+    uint64_t admit_seq = 0;
+    int64_t pos = 0;
+    int64_t recompute_cost = 1;   ///< tokens re-read on resume (pos - cached_prefix, >= 1)
+    int64_t cached_prefix = 0;    ///< prefix tokens restorable from prompt/conversation cache
+    int64_t slabs = 0;            ///< host KV slabs freed if preempted
+    int64_t vmm_chunks = 0;       ///< VMM chunks freed if preempted (GDN + idx_pooled)
+    int64_t produced = 0;         ///< tokens produced since admission/resume
+    int preempt_count = 0;        ///< prior preemptions of this request
+    bool is_grower = false;       ///< true iff slot == growing slot
+};
+
+struct KvPoolPreemptDecision {
+    int victim = -1;
+    const char* reason = "none";  ///< "lifo", "cheapest", "cheapest_multi", "fallback_lifo"
+};
+
+/// Pure victim selector for --kv-pool decode-time preemption.
+/// Selects among active batch slots (including the grower itself) using:
+/// - `lifo`: newest-first (`admit_seq` desc, tie-break highest `slot`).
+/// - `cheapest`: lowest `recompute_cost` among unguarded slots that can free `(short_slabs, short_vmm)`
+///   (or multi-victim cheapest non-growers if cheaper than preempting the grower / if no single candidate suffices).
+///   Guarded slots: `max_preempts > 0 && preempt_count >= max_preempts` (aging) or
+///   `preempt_count > 0 && resume_guard > 0 && produced < resume_guard` (resume guard).
+///   Fallback when every candidate is guarded: newest-first (`lifo`).
+inline KvPoolPreemptDecision kv_pool_pick_victim(
+    const std::vector<KvPoolPreemptCandidate>& cands,
+    int64_t short_slabs,
+    int64_t short_vmm,
+    KvPoolPreemptPolicy policy,
+    int64_t resume_guard,
+    int max_preempts) {
+    if (cands.empty()) return {-1, "none"};
+    auto pick_lifo = [&]() -> int {
+        const KvPoolPreemptCandidate* best = nullptr;
+        for (const auto& c : cands) {
+            if (!best || c.admit_seq > best->admit_seq ||
+                (c.admit_seq == best->admit_seq && c.slot > best->slot)) {
+                best = &c;
+            }
+        }
+        return best ? best->slot : -1;
+    };
+    if (policy == KvPoolPreemptPolicy::lifo) {
+        return {pick_lifo(), "lifo"};
+    }
+    auto is_guarded = [&](const KvPoolPreemptCandidate& c) -> bool {
+        if (max_preempts > 0 && c.preempt_count >= max_preempts) return true;
+        if (c.preempt_count > 0 && resume_guard > 0 && c.produced < resume_guard) return true;
+        return false;
+    };
+    auto cheaper = [](const KvPoolPreemptCandidate* a, const KvPoolPreemptCandidate* b) -> bool {
+        if (a->recompute_cost != b->recompute_cost) return a->recompute_cost < b->recompute_cost;
+        if (a->admit_seq != b->admit_seq) return a->admit_seq > b->admit_seq;
+        return a->slot > b->slot;
+    };
+    std::vector<const KvPoolPreemptCandidate*> unguarded;
+    unguarded.reserve(cands.size());
+    for (const auto& c : cands) {
+        if (!is_guarded(c)) unguarded.push_back(&c);
+    }
+    if (unguarded.empty()) {
+        return {pick_lifo(), "fallback_lifo"};
+    }
+    // 1. Cheapest single unguarded candidate that resolves the shortfall on its own.
+    const KvPoolPreemptCandidate* best_single = nullptr;
+    for (const auto* c : unguarded) {
+        const bool satisfies = c->is_grower || (c->slabs >= short_slabs && c->vmm_chunks >= short_vmm);
+        if (!satisfies) continue;
+        if (!best_single || cheaper(c, best_single)) best_single = c;
+    }
+    // 2. Cheapest multi-victim set of unguarded non-growers that contribute to the shortfall.
+    //    Wins if no single candidate suffices, or if preempting multiple cheap non-growers costs
+    //    strictly less than preempting the growing slot itself.
+    std::vector<const KvPoolPreemptCandidate*> contribs;
+    contribs.reserve(unguarded.size());
+    for (const auto* c : unguarded) {
+        if (c->is_grower) continue;
+        if ((short_slabs > 0 && c->slabs > 0) || (short_vmm > 0 && c->vmm_chunks > 0)) {
+            contribs.push_back(c);
+        }
+    }
+    std::sort(contribs.begin(), contribs.end(), cheaper);
+    if (!contribs.empty() && (!best_single || best_single->is_grower)) {
+        int64_t sum_slabs = 0, sum_vmm = 0, sum_cost = 0;
+        bool multi_meets = false;
+        for (const auto* c : contribs) {
+            sum_slabs += c->slabs;
+            sum_vmm += c->vmm_chunks;
+            sum_cost += c->recompute_cost;
+            if (sum_slabs >= short_slabs && sum_vmm >= short_vmm) {
+                multi_meets = true;
+                break;
+            }
+        }
+        if (multi_meets && (!best_single || sum_cost < best_single->recompute_cost)) {
+            return {contribs[0]->slot, "cheapest_multi"};
+        }
+    }
+    if (best_single) {
+        return {best_single->slot, "cheapest"};
+    }
+    if (!contribs.empty()) {
+        return {contribs[0]->slot, "cheapest_multi"};
+    }
+    return {pick_lifo(), "fallback_lifo"};
+}
 
 }  // namespace strata::core

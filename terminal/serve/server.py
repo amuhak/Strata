@@ -2336,7 +2336,7 @@ class StrataEngine:
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
-        yields, solo_again, refused = 0, 0, 0
+        yields, solo_again, refused, preempt_count = 0, 0, 0, 0
         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
@@ -2507,8 +2507,9 @@ class StrataEngine:
                         sq[slot].get_nowait()
                     pf = self.pen_from_key(orig_len, len(prompt))
                     sr = " slot_read=1" if self.slot_read else ""    # (the engine may answer without a token: adm_from)
-                    head = (f"BGENI {slot} {left}{leg_keys()}{pf} {embeddings}" if embeddings
-                            else f"BGEN {slot} {left}{leg_keys()}{pf}{sr}")
+                    pr = f" preempts={preempt_count}" if preempt_count > 0 else ""
+                    head = (f"BGENI {slot} {left}{leg_keys()}{pf}{pr} {embeddings}" if embeddings
+                            else f"BGEN {slot} {left}{leg_keys()}{pf}{sr}{pr}")
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
                             "started": began, "first_token": None}
@@ -2687,6 +2688,7 @@ class StrataEngine:
                             # --kv-pool decode-time preemption: engine freed this slot's KV/VMM cleanly;
                             # transparently re-queue and continue from ids + out without losing or corrupting tokens.
                             self.kv_pool_preemptions = getattr(self, "kv_pool_preemptions", 0) + 1
+                            preempt_count += 1
                             carry_leg(carry, self.last)
                             self.slot_held[slot] = []
                             self.slot_live[slot] = None

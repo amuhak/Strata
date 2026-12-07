@@ -94,7 +94,7 @@ const Case kCases[] = {
     {"shexp", 8, 2048, 512, 40, 40, 3},
 };
 constexpr int kNCases = int(sizeof(kCases) / sizeof(kCases[0]));
-constexpr int kMaxT = 4;
+constexpr int kMaxT = 8;
 
 size_t bytes_of(int type, int n_in, int n_out) {
     switch (type) {
@@ -539,6 +539,19 @@ void il5p_fn(const Call& c) {
 }
 
 template <int WPB, int RPW>
+void q5w_fn(const Call& c) {
+    if (c.T < 5 || c.T > 8 || c.n_in() != 2048) { ref_fn(c); return; }
+    q5w_launch<WPB, RPW>(c.T, c.w(), (const Q81Block*) c.xq(), c.y(), c.n_in(), c.n_out(), c.s);
+}
+
+template <int WPB, int NBUF, int BPS>
+void q8p_fn(const Call& c) {
+    if (c.n_in() == 2048) q8p_launch_bpr<64, WPB, NBUF, BPS>(c.T, c.w(), (const Q81Block*) c.xq(), c.y(), c.n_out(), c.s, 82);
+    else if (c.n_in() == 4096) q8p_launch_bpr<128, WPB, NBUF, BPS>(c.T, c.w(), (const Q81Block*) c.xq(), c.y(), c.n_out(), c.s, 82);
+    else ref_fn(c);
+}
+
+template <int WPB, int RPW>
 void q6w_fn(const Call& c) {
     if (c.n_in() != 2048) { ref_fn(c); return; }
     q6w_launch<WPB, RPW>(c.T, c.w(), (const Q81Block*) c.xq(), c.y(), c.n_out(), c.s);
@@ -583,6 +596,9 @@ const Var kVars[] = {
     {"il5p_4_3_2", 0x1, il5p_fn<4, 3, 2, 1>, "... 4 warps, 3 buffers, 2 blocks / SM"},
     {"il5p_2_2_8", 0x1, il5p_fn<2, 2, 8, 1>, "... 2 warps, 2 buffers, 8 blocks / SM"},
     {"il5p_1_3_8", 0x1, il5p_fn<1, 3, 8, 1>, "... 1 warp, 3 buffers, 8 blocks / SM"},
+    {"q5w_4x2", 0x1, q5w_fn<4, 2>, "Q5_K wide-T multi-row cp.async (no interleave): 4 warps x 2 rows"},
+    {"q5w_4x3", 0x1, q5w_fn<4, 3>, "Q5_K wide-T multi-row cp.async (no interleave): 4 warps x 3 rows"},
+    {"q5w_2x3", 0x1, q5w_fn<2, 3>, "Q5_K wide-T multi-row cp.async (no interleave): 2 warps x 3 rows"},
     {"il5p_1_3_12", 0x1, il5p_fn<1, 3, 12, 1>, "... 1 warp, 3 buffers, 12 blocks / SM"},
     {"il5p_4_2_3", 0x1, il5p_fn<4, 2, 3, 1>, "Q5_K IL persistent pipelined: 4 warps, 2 buffers, 3 blocks / SM"},
     {"il5p_4_2_4", 0x1, il5p_fn<4, 2, 4, 1>, "... 4 warps, 2 buffers, 4 blocks / SM"},
@@ -597,6 +613,13 @@ const Var kVars[] = {
     {"q8w_4x1", 0x2, q8w_fn<4, 1>, "Q8_0 staged rows, 4 warps x 1 row"},
     {"q8w_2x2", 0x2, q8w_fn<2, 2>, "Q8_0 staged rows, 2 warps x 2 rows"},
     {"q8w_4x2", 0x2, q8w_fn<4, 2>, "Q8_0 staged rows, 4 warps x 2 rows"},
+    {"q8p_1_2_6", 0x2, q8p_fn<1, 2, 6>, "Q8_0 persistent pipelined: 1 warp, 2 bufs, 6 blk/SM"},
+    {"q8p_1_2_8", 0x2, q8p_fn<1, 2, 8>, "Q8_0 persistent pipelined: 1 warp, 2 bufs, 8 blk/SM"},
+    {"q8p_1_3_4", 0x2, q8p_fn<1, 3, 4>, "Q8_0 persistent pipelined: 1 warp, 3 bufs, 4 blk/SM"},
+    {"q8p_1_3_8", 0x2, q8p_fn<1, 3, 8>, "Q8_0 persistent pipelined: 1 warp, 3 bufs, 8 blk/SM"},
+    {"q8p_2_2_4", 0x2, q8p_fn<2, 2, 4>, "Q8_0 persistent pipelined: 2 warps, 2 bufs, 4 blk/SM"},
+    {"q8p_2_2_6", 0x2, q8p_fn<2, 2, 6>, "Q8_0 persistent pipelined: 2 warps, 2 bufs, 6 blk/SM"},
+    {"q8p_2_3_4", 0x2, q8p_fn<2, 3, 4>, "Q8_0 persistent pipelined: 2 warps, 3 bufs, 4 blk/SM"},
     {"q8u_r1", 0x2, q8u_fn<1>, "Q8_0 production layout, unrolled hoisted loads, 1 row / block"},
     {"q8u_r2", 0x2, q8u_fn<2>, "Q8_0 production layout, unrolled hoisted loads, 2 rows / block"},
     {"shpair_u2", 0x8, shexp_pair_u_fn<2>, "shared expert: unrolled pair (2 rows), production swiglu / down"},

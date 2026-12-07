@@ -39,15 +39,15 @@ namespace {
 constexpr int kN = (int) core::kCompiledGeometry.n_embd;
 constexpr int kFF = (int) core::kCompiledGeometry.n_ff;
 constexpr bool kGeomOk = kN == 2048 && kFF == 512;
-constexpr int kMaxT = 4;
-constexpr int kChunk = 2;              // entries per pass over a row (the code handles one or two; a group of 3-4 entries takes two passes)
+constexpr int kMaxT = 8;
+constexpr int kChunk = 2;              // entries per pass over a row (groups > 2 entries loop in chunks of 2, reusing weights from L2)
 constexpr int kBS = 256;
 constexpr int kXB = kN / 32;           // q8_1 blocks per activation row
 constexpr int kHB = kFF / 32;          // q8_1 blocks per h row
 constexpr int kGuCh = kFF / 32;        // gate/up blocks per group (32 h rows each)
 constexpr int kDnRows = 32;            // down rows per block
 constexpr int kDnCh = kN / kDnRows;    // down blocks per group
-constexpr int kMaxG = 32;
+constexpr int kMaxG = 80;
 constexpr uint32_t kFull = 0xffffffffu;
 
 struct Q81 {   // block_q8_1: 36 bytes per 32 values
@@ -376,13 +376,23 @@ __device__ __forceinline__ W23 dec23t(const Tab16& T, const R23& r, int iqs) {  
     return w;
 }
 __device__ __forceinline__ void cp16(void* sm, const void* g) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const unsigned s = (unsigned) __cvta_generic_to_shared(sm);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(s), "l"(g) : "memory");
+#else
+    *static_cast<uint4*>(sm) = *static_cast<const uint4*>(g);
+#endif
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
 template <int N>
 __device__ __forceinline__ void cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+#endif
 }
 
 template <int WPB, int NB, int MINB>
@@ -538,6 +548,19 @@ __global__ void __launch_bounds__(kDnBS, MK_DN_MINB) mk_dn_kernel(const ExpArgs 
     }
 }
 
+bool mk_dn_wide_env() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_MK_DN_WIDE"); return e == nullptr || e[0] != '0'; }();
+    return on;
+}
+bool mk_gu_sm80_ok() {
+    int dev = 0, maj = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return maj >= 8;
+}
+
 void check_launch(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + " launch: " + cudaGetErrorString(e));
@@ -566,8 +589,10 @@ size_t mk_moe_experts_hq_bytes(long long plan_cap) {
 
 bool mk_moe_down_supported(int n_tok, long long plan_cap, long long grid_groups, size_t down_off, size_t d_row) {
 #if !defined(__HIPCC__)
-    return mk_moe_experts_supported(n_tok) && grid_groups >= 1 && grid_groups <= kMaxG && grid_groups <= plan_cap && d_row == (size_t) kFF / 256 * sizeof(BlockQ4K) &&
-           down_off == 2 * (size_t) kFF * ((size_t) kN / 256 * sizeof(BlockIQ4XS));
+    const int max_t = mk_dn_wide_env() ? kMaxT : 4;
+    const int max_g = mk_dn_wide_env() ? kMaxG : 32;
+    return kGeomOk && n_tok >= 1 && n_tok <= max_t && grid_groups >= 1 && grid_groups <= max_g && grid_groups <= plan_cap &&
+           d_row == (size_t) kFF / 256 * sizeof(BlockQ4K) && down_off == 2 * (size_t) kFF * ((size_t) kN / 256 * sizeof(BlockIQ4XS));
 #else
     (void) n_tok; (void) plan_cap; (void) grid_groups; (void) down_off; (void) d_row;
     return false;
@@ -603,7 +628,8 @@ void mk_moe_down(const void* hq, int n_tok, const int32_t* plan, long long plan_
 
 bool mk_moe_gu_supported(int n_tok, long long plan_cap, long long grid_groups, size_t gu_row, size_t up_off) {
 #if !defined(__HIPCC__)
-    return kGeomOk && n_tok == 2 && grid_groups >= 1 && grid_groups <= plan_cap && grid_groups <= kMaxG && gu_row == (size_t) kN / 256 * sizeof(BlockIQ4XS) && up_off == (size_t) kFF * gu_row;
+    return kGeomOk && n_tok == 2 && grid_groups >= 1 && grid_groups <= plan_cap && grid_groups <= 32 &&
+           gu_row == (size_t) kN / 256 * sizeof(BlockIQ4XS) && up_off == (size_t) kFF * gu_row && mk_gu_sm80_ok();
 #else
     (void) n_tok; (void) plan_cap; (void) grid_groups; (void) gu_row; (void) up_off;
     return false;

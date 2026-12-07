@@ -32,6 +32,7 @@ constexpr int kNE = (int) core::kCompiledGeometry.n_expert;
 constexpr int kK = (int) core::kCompiledGeometry.n_expert_used;
 constexpr bool kGeomOk = kNE == 256 && kN % 512 == 0 && kK >= 1 && kK <= 8;
 constexpr int kMaxT = (32 / kK) < 4 ? (32 / kK) : 4;   // plan entries fit one warp, at most 4 tokens
+constexpr int kTailMaxT = 8;                                                                // mk_tail scans plan dst[] in 32-lane chunks up to 8 tokens
 constexpr int kRows = MK_FRONT_ROWS;                                                        // router rows per logits block
 constexpr int kHelpers = 16;                                                                // the last arrivals of the logits blocks, who do the rest
 constexpr uint32_t kFull = 0xffffffffu;
@@ -568,11 +569,14 @@ __global__ void __launch_bounds__(BS) mk_tail_kernel(const TailArgs a) {
     const float4 sh = reinterpret_cast<const float4*>(a.shared)[(size_t) tk * N4 + c4];
     const int32_t* dstp = a.plan + 4 + a.capx + 1;
     const int nh = a.plan[1];
-    const int row = lane < a.capx ? dstp[lane] : -1;
     unsigned hitmask = 0;
+    for (int base = 0; base < nh; base += 32) {
+        const int idx = base + lane;
+        const int row = idx < nh ? dstp[idx] : -1;
 #pragma unroll
-    for (int r = 0; r < K; ++r)
-        if (__any_sync(kFull, lane < nh && row == tk * K + r)) hitmask |= 1u << r;
+        for (int r = 0; r < K; ++r)
+            if (__any_sync(kFull, row == tk * K + r)) hitmask |= 1u << r;
+    }
     if (need_wait) {
         if (tid == 0) {
             while (*(const volatile uint32_t*) a.flag < a.ring) strata_spin_pause();
@@ -695,7 +699,9 @@ void mk_moe_front(const float* x, const uint16_t* w_router, int n_tok, void* ws,
 
 bool mk_moe_tail_supported(int n_tok) {
 #if !defined(__HIPCC__)
-    return kGeomOk && (kN % 4) == 0 && (kN / 4) % 128 == 0 && n_tok >= 1 && n_tok <= kMaxT;
+    static const bool wide = [] { const char* e = std::getenv("STRATA_MK_TAIL_WIDE"); return e == nullptr || e[0] != '0'; }();
+    const int max_t = wide ? kTailMaxT : kMaxT;
+    return kGeomOk && (kN % 4) == 0 && (kN / 4) % 128 == 0 && n_tok >= 1 && n_tok <= max_t;
 #else
     (void) n_tok;
     return false;

@@ -165,6 +165,8 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 /// switch off, and on HIP; the caller then makes its usual native_mmvq call.
 bool native_q8_0_staged(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 bool native_q8_0_staged_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in, int n_out, int ncols, void* stream);
+/// STRATA_Q8W_DENSE (default on for sm_86, =0 off, =1 any CUDA card): paired Q8_0 staged projection (e.g. attn_k + attn_v, 2048 -> 512, 1-8 cols).
+bool native_q8_0_dense_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in, int n_out, int ncols, void* stream);
 
 // Fork F4 (Eddoursul): 2..4 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
 // columns) or 4 (3-4), zero-padded; nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32 pm[8][nb][CP]

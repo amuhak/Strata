@@ -613,11 +613,15 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // --pipeline-windows 2 (the forcing graphs): the chain shares its card with stage 1's windows and the next launch
     // on stage 0 waits for it, so its stream gets the highest priority there (STRATA_MTP_PRIORITY=0: the default)
     bool prio = false;
+    int prio_hi_val = 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // (HIP, Metal: the default priority)
     static const bool hi_prio = [] { const char* v = std::getenv("STRATA_MTP_PRIORITY"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool prio_all = [] { const char* v = std::getenv("STRATA_MTP_PRIO"); return v == nullptr || std::atoi(v) != 0; }();
     int prio_lo = 0, prio_hi = 0;
-    if (force_on_ && hi_prio && cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess)
+    if ((force_on_ || prio_all) && hi_prio && cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess) {
         prio = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
+        if (prio) prio_hi_val = prio_hi;
+    }
     cudaGetLastError();
 #endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -645,7 +649,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 #endif
     if (!prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
 #if !defined(STRATA_USE_HIP)
-    if (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess ||
+    bool side_ok = false;
+#if !defined(STRATA_GPU_METAL)
+    if (prio) {
+        side_ok = cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, prio_hi_val) == cudaSuccess;
+        if (!side_ok) cudaGetLastError();
+    }
+#endif
+    if ((!side_ok && cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess) ||
         cudaEventCreateWithFlags(&sh_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&sh_join_, cudaEventDisableTiming) != cudaSuccess) {
         err = "mtp: streams";
@@ -1961,11 +1972,38 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (probs) probs[j] = ((volatile float*) h_prob_)[j];
             prefetch_ple(drafts[j]);
         }
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+        const int last = max_steps - 1;
+        static const bool mtp_spin = [] {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            const char* v = std::getenv("STRATA_MTP_SPIN");
+            return v == nullptr || std::atoi(v) != 0;
+#else
+            return false;
+#endif
+        }();
+        cudaError_t se = cudaErrorNotReady;
+        if (mtp_spin) {
+            uint32_t spins = 0;
+            while (((volatile int32_t*) h_out_)[last] < 0) {
+#if defined(_WIN32) || defined(__x86_64__)
+                strata_cpu_pause();
+#endif
+                if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+            }
+            strata_load_fence();
+            for (int q_it = 0; q_it < 512; ++q_it) {
+                se = cudaStreamQuery(cs_);
+                if (se != cudaErrorNotReady) break;
+#if defined(_WIN32) || defined(__x86_64__)
+                strata_cpu_pause();
+#endif
+            }
+        }
+        if (se == cudaErrorNotReady) se = cudaStreamSynchronize(cs_);
+        if (se != cudaSuccess) {
+            err = std::string("mtp draft: ") + cudaGetErrorString(se);
             return false;
         }
-        const int last = max_steps - 1;
         drafts[last] = ((volatile int32_t*) h_out_)[last];
         if (probs) probs[last] = ((volatile float*) h_prob_)[last];
         prefetch_ple(drafts[last]);

@@ -277,10 +277,11 @@ __global__ void __launch_bounds__(RT) resolve_shared_kernel(SharedResolveArgs a,
                                                             const int32_t* __restrict__ steps, int cap,
                                                             int page_size) {
     __shared__ int s_nmiss, s_overflow, s_lookups, s_cut;
+    __shared__ unsigned int s_overflow_mask;
     __shared__ int warp_sums[32];
     const SharedKvStreamMap m = a.map;
     const int epoch = m.ctl[0] + 1;
-    if (threadIdx.x == 0) { s_nmiss = 0; s_overflow = 0; s_lookups = 0; }
+    if (threadIdx.x == 0) { s_nmiss = 0; s_overflow = 0; s_overflow_mask = 0u; s_lookups = 0; }
     __syncthreads();
 
     // 1. Walk all query rows across all active owner groups: stamp hits with this epoch, claim misses once (-1 -> -2).
@@ -310,6 +311,7 @@ __global__ void __launch_bounds__(RT) resolve_shared_kernel(SharedResolveArgs a,
                         // Overflow guard: never write past miss_owner/miss_block[n_slots]; restore page_table entry.
                         pt[b] = -1;
                         atomicAdd(&s_overflow, 1);
+                        atomicOr(&s_overflow_mask, 1u << ow);
                     }
                 }
             }
@@ -350,7 +352,11 @@ __global__ void __launch_bounds__(RT) resolve_shared_kernel(SharedResolveArgs a,
     for (int k = threadIdx.x; k < need; k += RT) {
         const int ow = m.miss_owner[k];
         const int b = m.miss_block[k];
-        if (k >= placed) { m.page_tables[ow][b] = -1; continue; }
+        if (k >= placed) {
+            m.page_tables[ow][b] = -1;
+            atomicOr(&s_overflow_mask, 1u << ow);
+            continue;
+        }
         const int sl = m.miss_slot[k];
         const int old_o = m.slot_owner[sl];
         const int old_b = m.slot_block[sl];
@@ -361,13 +367,23 @@ __global__ void __launch_bounds__(RT) resolve_shared_kernel(SharedResolveArgs a,
         m.slot_ref[sl] = 1;
         m.page_tables[ow][b] = sl;
     }
+    __syncthreads();
     if (threadIdx.x == 0) {
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
         if (placed < need || s_overflow > 0) {
             m.ctl[3] += 1;
-            if (m.host_overflow != nullptr) *m.host_overflow = 1;
+            if (m.host_overflow != nullptr) {
+                unsigned int mask = s_overflow_mask;
+                if (mask == 0u) {
+                    for (int g = 0; g < a.ng; ++g) mask |= (1u << a.owner[g]);
+                }
+                for (int ow = 0; ow < m.n_owners; ++ow) {
+                    if (mask & (1u << ow)) m.host_overflow[ow] = 1;
+                }
+                __threadfence_system();
+            }
         }
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;

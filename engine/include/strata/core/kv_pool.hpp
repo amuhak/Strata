@@ -104,8 +104,12 @@ public:
     /// cudaFreeHost + cudaHostAlloc churn between consecutive uncached requests).
     void reset_owner_for_reuse(int owner, int64_t keep_tokens, void* stream = nullptr);
 
-    /// Read and clear the zero-copy host overflow flag set by resolve_shared_kernel on any resident-pool overflow.
-    bool consume_overflow();
+    /// Read and clear the zero-copy per-owner host overflow flag set by resolve_shared_kernel on resident-pool overflow.
+    bool consume_overflow_owner(int owner);
+    /// Read and clear all per-owner overflow flags, returning a bitmask (bit `ow` set iff owner `ow` overflowed).
+    uint32_t consume_overflow_mask();
+    /// Convenience wrapper: true if any owner overflowed (clears all flags).
+    bool consume_overflow() { return consume_overflow_mask() != 0u; }
 
     /// Ensure `owner` has mapped GDN state, mapped idx_pooled chunks, and allocated host KV slabs for `need_tokens`.
     /// Newly mapped idx_pooled chunks are zeroed on `stream`. If `gdn_zero` is true and GDN was newly mapped,
@@ -225,7 +229,7 @@ private:
 
     std::vector<SharedLayer> layers_;
     std::vector<std::unique_ptr<OwnerState>> owners_;
-    int32_t* h_overflow_ = nullptr;   ///< pinned mapped host flag (written by resolve_shared_kernel only on overflow)
+    int32_t* h_overflow_ = nullptr;   ///< pinned mapped host array [kKvSharedMaxOwners] (written per-owner on overflow)
     int32_t* d_overflow_ = nullptr;   ///< device alias of h_overflow_
 };
 

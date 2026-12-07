@@ -17418,7 +17418,11 @@ int main(int argc, char** argv) {
                 if (!kv_pool_mgr.transfer_owner(0, b + 1, std::max<int64_t>(upto, 1), e, main_cs)) return fail_invalidate();
                 if (!kvpool_copy_small_state(ss, to, ids, e)) return fail_invalidate();
                 if (cudaStreamSynchronize(main_stream) != cudaSuccess) { e = "kvpool copy_to_slot: post sync failed"; return fail_invalidate(); }
-                if (batch_mtp) {
+                if (batch_df2) {
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (!slot_df2[(size_t) b]->copy_state_from(df2, e)) return fail_invalidate();
+#endif
+                } else if (batch_mtp) {
                     const strata::core::OnDevice on_mtp(mtp.device());
                     strata::core::ConversationKv image;
                     if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
@@ -17506,7 +17510,11 @@ int main(int argc, char** argv) {
                 if (cudaStreamSynchronize(main_stream) != cudaSuccess) { e = "kvpool copy_from_slot: post sync failed"; return fail_invalidate(); }
                 bs[(size_t) b].cached = false;
                 bs[(size_t) b].coalesced = false;
-                if (batch_mtp) {
+                if (batch_df2) {
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (!df2.copy_state_from(*slot_df2[(size_t) b], e)) return fail_invalidate();
+#endif
+                } else if (batch_mtp) {
                     const strata::core::OnDevice on_mtp(mtp.device());
                     strata::core::ConversationKv image;
                     if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||

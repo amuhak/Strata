@@ -170,6 +170,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     Engine,
     EngineClosing,
     EngineDied,
+    EngineKvPoolOverflow,
     EngineNonFinite,
     EngineSilent,
     EngineStarting,
@@ -1789,7 +1790,10 @@ class StrataEngine:
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 self._raise_if_fatal_gpu(line)
-                raise ValueError(line[4:].strip())
+                msg = line[4:].strip()
+                if msg.startswith("kvpool resident VRAM overflow"):
+                    raise EngineKvPoolOverflow(msg)
+                raise ValueError(msg)
             if line.startswith("DONE") and self._ctl_mode == "solo":
                 self._ctl_result = ("done", None)
                 return
@@ -2676,7 +2680,7 @@ class StrataEngine:
                         if f[3:4] == ["kvpool_overflow"]:
                             self.slot_held[slot] = []
                             self._kvpool_notify()
-                            raise EngineNonFinite("kvpool resident VRAM overflow (attention aborted rather than returning masked blocks)")
+                            raise EngineKvPoolOverflow("kvpool resident VRAM overflow (attention aborted rather than returning masked blocks)")
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
                         if (f[3:4] == ["preempt"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.batch_eos_ids)):
@@ -2799,10 +2803,14 @@ class StrataEngine:
                 held[0] = (solo_leg[0] + out[solo_leg[1]:-1]) if len(out) > solo_leg[1] else []
                 used[0] = time.time()
             if reserved is not None and same and reserved < len(busy):
+                if self._ctl_erred and reserved < len(held):
+                    held[reserved] = []
                 with self.slot_cv:
                     busy[reserved] = False
                     claims.discard(reserved)
                     self.slot_cv.notify_all()
+                if self._ctl_erred:
+                    self._kvpool_notify()
             if slot is not None and same and not handed and slot < len(busy):
                 live_slots[slot] = None
                 used[slot] = time.time()
@@ -6794,6 +6802,10 @@ class Service:
                                         break
                         except EngineNonFinite:
                             nonfinite = True
+                        except EngineKvPoolOverflow as e:
+                            finish = "error"
+                            print(f"[strata] kv-pool resident overflow error: {e}", flush=True)
+                            raise
                         except EngineDied as e:
                             finish = "error"
                             self._say_died(e)
@@ -8498,6 +8510,10 @@ def make_handler(svc: Service):
                 print(f"[strata] 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": str(e)}})
+            except EngineKvPoolOverflow as e:
+                print(f"[strata] 503: {e}", flush=True)
+                self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
+                           else {"error": {"type": "server_error", "message": str(e)}})
             except ValueError as e:
                 print(f"[strata] 400 invalid request: {e}", flush=True)
                 if path == "/v1/responses":
@@ -8951,6 +8967,8 @@ def make_handler(svc: Service):
                 self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
             except StructuredOutputError as e:
                 self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
+            except EngineKvPoolOverflow as e:
+                self._chat_failed(str(e))
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 self._chat_failed(str(e))   # headers are sent, so no 400 now
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
@@ -9064,6 +9082,8 @@ def make_handler(svc: Service):
                                                                 code="server_error"))
                 except EngineNonFinite as e:                 # #879, twice: not the request's fault
                     return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
+                except EngineKvPoolOverflow as e:
+                    return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
                 except ValueError as e:                      # the engine's ERR line
                     return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
                 return self._json(200, result)
@@ -9100,6 +9120,8 @@ def make_handler(svc: Service):
                 self._responses_failed(asm, str(e), "queue_wait_timeout", send)
             except StructuredOutputError as e:
                 self._responses_failed(asm, str(e), "structured_output_failed", send)
+            except EngineKvPoolOverflow as e:
+                self._responses_failed(asm, str(e), "server_error", send)
             except ValueError as e:                          # the engine's ERR after the stream started
                 self._responses_failed(asm, str(e), "server_error", send)
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
@@ -9260,6 +9282,8 @@ def make_handler(svc: Service):
                                                    "message": str(e)}}
                 self._note(error=err["error"])
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            except EngineKvPoolOverflow as e:
+                self._anthropic_failed(str(e), "api_error")
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self._note(error=err["error"])
@@ -9465,6 +9489,68 @@ def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
     httpd.svc = svc
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
+
+
+_KV_POOL_FALLBACK_MARKS = (
+    "--kv-pool init failed",
+    "--kv-pool is off",
+)
+
+
+def _error_indicates_kv_pool_fallback(exc: BaseException, log_path: str | None = None) -> bool:
+    """True only when a startup failure shows the engine declined/failed --kv-pool and fell back to standard KV."""
+    text = str(exc)
+    if any(m in text for m in _KV_POOL_FALLBACK_MARKS):
+        return True
+    if log_path:
+        try:
+            with open(log_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 16384))
+                tail = f.read().decode("utf-8", errors="replace")
+            # Only inspect lines from the last engine start marker onward.
+            marker = tail.rfind("engine started:")
+            recent = tail[marker:] if marker >= 0 else tail
+            if any(m in recent for m in _KV_POOL_FALLBACK_MARKS):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _start_engine_with_kv_pool_fallback(
+    cfg: dict,
+    *,
+    expected_kv_pool: bool,
+    lazy: bool,
+    start_fn,
+    make_non_pooled_fn,
+    on_fallback_cfg=None,
+):
+    """Start the engine and, ONLY if --kv-pool fell back at runtime (causing either a pool-fallback startup failure
+    or READY omitting 'kvpool'), restart once with standard multi-slot VRAM sizing and vision defaults.
+    Never retries unrelated startup errors, and propagates EngineStuck if closing the first engine fails."""
+    try:
+        engine = start_fn(cfg)
+    except Exception as e:
+        if (expected_kv_pool and not lazy and not isinstance(e, EngineStuck)
+                and _error_indicates_kv_pool_fallback(e, cfg.get("log"))):
+            print("[strata] engine fell back from --kv-pool during startup; retrying once with standard multi-slot VRAM sizing", flush=True)
+            fb_cfg = make_non_pooled_fn()
+            if on_fallback_cfg is not None:
+                on_fallback_cfg(fb_cfg)
+            return start_fn(fb_cfg), fb_cfg
+        raise
+    if expected_kv_pool and not lazy and not getattr(engine, "kv_pool_active", False):
+        print("[strata] engine fell back from --kv-pool (READY omitted kvpool); restarting once with standard multi-slot VRAM sizing and vision defaults", flush=True)
+        # Do NOT swallow EngineStuck: starting a second engine while the first is still alive would double-allocate GPU/RAM.
+        engine.close()
+        fb_cfg = make_non_pooled_fn()
+        if on_fallback_cfg is not None:
+            on_fallback_cfg(fb_cfg)
+        return start_fn(fb_cfg), fb_cfg
+    return engine, cfg
 
 
 def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, env: dict, lazy: bool, tok, *, offline: bool = False,
@@ -10269,31 +10355,21 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     vision = Vision(vcfg2, log=appendlog.open_append(new_cfg["log"]) if new_cfg.get("log") else None,
                                     env=vision_env(new_cfg, env2), lazy=lazy)
 
-            try:
-                engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
-            except Exception:
-                if expected_kv_pool and not lazy:
-                    print("[strata] engine failed to start under --kv-pool sizing; retrying once with standard multi-slot VRAM sizing", flush=True)
-                    fb_cfg = _make_non_pooled_cfg()
-                    _recreate_vision_if_needed(fb_cfg)
-                    cfg = fb_cfg
-                    env = child_env(cfg, offline=a.offline)
-                    configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
-                    engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
-                else:
-                    raise
-            if expected_kv_pool and not lazy and not getattr(engine, "kv_pool_active", False):
-                print("[strata] engine fell back from --kv-pool (READY omitted kvpool); restarting once with standard multi-slot VRAM sizing and vision defaults", flush=True)
-                try:
-                    engine.close()
-                except Exception:
-                    pass
-                fb_cfg = _make_non_pooled_cfg()
+            def _on_kv_pool_fallback(fb_cfg: dict) -> None:
+                nonlocal cfg, env
                 _recreate_vision_if_needed(fb_cfg)
                 cfg = fb_cfg
                 env = child_env(cfg, offline=a.offline)
                 configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
-                engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+
+            engine, cfg = _start_engine_with_kv_pool_fallback(
+                cfg,
+                expected_kv_pool=expected_kv_pool,
+                lazy=lazy,
+                start_fn=lambda c: start_engine_or_fallback(c, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry),
+                make_non_pooled_fn=_make_non_pooled_cfg,
+                on_fallback_cfg=_on_kv_pool_fallback,
+            )
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],

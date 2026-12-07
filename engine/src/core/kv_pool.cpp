@@ -171,8 +171,10 @@ bool KvPoolManager::init(const ModelGeometry& g, const KvPoolConfig& cfg, std::s
     }
 
     // 1. Allocate ONE shared resident VRAM KV pool + SharedKvStreamMap per QSA layer,
-    // plus one tiny zero-copy mapped host overflow flag shared across layers.
-    if (cudaHostAlloc((void**) &h_overflow_, sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+    // plus a tiny zero-copy mapped per-owner host overflow array shared across layers.
+    if (cudaHostAlloc((void**) &h_overflow_,
+                      (size_t) strata::kernels::kKvSharedMaxOwners * sizeof(int32_t),
+                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
         h_overflow_ == nullptr ||
         cudaHostGetDevicePointer((void**) &d_overflow_, h_overflow_, 0) != cudaSuccess || d_overflow_ == nullptr) {
         (void) cudaGetLastError();
@@ -180,7 +182,7 @@ bool KvPoolManager::init(const ModelGeometry& g, const KvPoolConfig& cfg, std::s
         shutdown();
         return false;
     }
-    *h_overflow_ = 0;
+    for (int ow = 0; ow < strata::kernels::kKvSharedMaxOwners; ++ow) h_overflow_[ow] = 0;
 
     layers_.resize((size_t) n_qsa_);
     shared_resident_vram_bytes_ = 0;
@@ -372,6 +374,9 @@ bool KvPoolManager::attach_gdn(int owner, SessionState& ss, std::string& err) {
 
 void KvPoolManager::reset_all_resident(void* stream) {
     if (!init_) return;
+    if (h_overflow_ != nullptr) {
+        for (int ow = 0; ow < strata::kernels::kKvSharedMaxOwners; ++ow) h_overflow_[ow] = 0;
+    }
     for (int64_t qi = 0; qi < n_qsa_; ++qi)
         strata::kernels::kv_stream_shared_reset(layers_[(size_t) qi].map, stream);
 }
@@ -411,16 +416,43 @@ bool KvPoolManager::can_ever_fit(int64_t need_tokens) const {
     return t_slabs <= budget_slabs_ && t_vmm <= budget_vmm_chunks_;
 }
 
-bool KvPoolManager::consume_overflow() {
-    if (!init_ || h_overflow_ == nullptr) return false;
-    const int32_t v = *static_cast<volatile int32_t*>(h_overflow_);
-    if (v == 0) return false;
-    *static_cast<volatile int32_t*>(h_overflow_) = 0;
+bool KvPoolManager::consume_overflow_owner(int owner) {
+    if (!init_ || h_overflow_ == nullptr || owner < 0 || owner >= cfg_.max_owners) return false;
+    // Debug/test fault injection (0 overhead when unset): inject one overflow for a specific owner
+    // after STRATA_DBG_KVPOOL_OVERFLOW_AFTER checks on that owner.
+    static const int dbg_ow = [] {
+        const char* e = std::getenv("STRATA_DBG_KVPOOL_OVERFLOW_OWNER");
+        return e && e[0] ? std::atoi(e) : -1;
+    }();
+    if (dbg_ow >= 0 && owner == dbg_ow) {
+        static int dbg_rem = [] {
+            const char* e = std::getenv("STRATA_DBG_KVPOOL_OVERFLOW_AFTER");
+            return e && e[0] ? std::max(1, std::atoi(e)) : 1;
+        }();
+        static bool dbg_fired = false;
+        if (!dbg_fired && --dbg_rem <= 0) {
+            dbg_fired = true;
+            h_overflow_[owner] = 1;
+        }
+    }
+    volatile int32_t* p = h_overflow_ + owner;
+    if (*p == 0) return false;
+    *p = 0;
     return true;
+}
+
+uint32_t KvPoolManager::consume_overflow_mask() {
+    if (!init_ || h_overflow_ == nullptr) return 0u;
+    uint32_t mask = 0u;
+    for (int ow = 0; ow < cfg_.max_owners; ++ow) {
+        if (consume_overflow_owner(ow)) mask |= (1u << ow);
+    }
+    return mask;
 }
 
 void KvPoolManager::reset_owner_for_reuse(int owner, int64_t keep_tokens, void* stream) {
     if (!init_ || owner < 0 || owner >= cfg_.max_owners) return;
+    if (h_overflow_ != nullptr) h_overflow_[owner] = 0;
     OwnerState& O = *owners_[(size_t) owner];
     // 1. Invalidate resident VRAM entries for this owner so stale blocks from the old conversation are never hit.
     if (O.resident_dirty) {
@@ -642,6 +674,7 @@ bool KvPoolManager::ensure_owner(int owner, int64_t need_tokens, std::string& er
 
 int64_t KvPoolManager::release_owner(int owner, void* stream) {
     if (!init_ || owner < 0 || owner >= cfg_.max_owners) return 0;
+    if (h_overflow_ != nullptr) h_overflow_[owner] = 0;
     OwnerState& O = *owners_[(size_t) owner];
     const bool had_any = O.slabs_mapped > 0 || O.idx_chunks > 0 || O.gdn_vmm.mapped();
     if (!had_any && !O.resident_dirty) return 0;

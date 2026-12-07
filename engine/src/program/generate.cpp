@@ -7910,6 +7910,18 @@ int main(int argc, char** argv) {
                                  perr.c_str());
                 } else {
                     strata::core::kv_pool_set_active(&kv_pool_mgr);
+                    {
+                        const char* pe = std::getenv("STRATA_KVPOOL_PREEMPT");
+                        std::string ps = pe && pe[0] ? std::string(pe) : std::string("cheapest");
+                        for (char& ch : ps) ch = (char) std::tolower((unsigned char) ch);
+                        const bool is_lifo = (ps == "lifo" || ps == "0" || ps == "old");
+                        const char* ge = std::getenv("STRATA_KVPOOL_RESUME_GUARD");
+                        const int64_t rg = ge && ge[0] ? std::max<int64_t>(0, std::atoll(ge)) : (int64_t) 64;
+                        const char* ke = std::getenv("STRATA_KVPOOL_MAX_PREEMPTS");
+                        const int mp = ke && ke[0] ? std::max<int>(0, std::atoi(ke)) : 2;
+                        std::fprintf(stderr, "strata kv-pool: preemption policy=%s (resume_guard=%lld, max_preempts=%d)\n",
+                                     is_lifo ? "lifo" : "cheapest", (long long) rg, mp);
+                    }
                     // Activate kv-pool-specific speedups ONLY after the pool is actually live & initialized.
                     // Audit: none of the 10 env vars below (apply_parallel_defaults_cuda + STRATA_BATCH_SIDE_MIXER)
                     // is read anywhere before this point — earliest reads are STRATA_BATCH_SELF_COMMIT (~line 8378),
@@ -17101,8 +17113,9 @@ int main(int argc, char** argv) {
             uint64_t caps = 0;             ///< Verifier::graphs_made() then (a round across a capture is not timed)
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
-            uint64_t admit_seq = 0;        ///< --kv-pool: monotonic admission order (LIFO preemption avoids thrashing)
+            uint64_t admit_seq = 0;        ///< --kv-pool: monotonic admission order (tie-break / LIFO fallback)
             uint64_t last_used_seq = 0;    ///< --kv-pool: monotonic LRU timestamp for idle slot eviction
+            int preempt_count = 0;         ///< --kv-pool: prior preemptions of this request (for resume guard & aging)
             int64_t drafts_off = 0, drafts_acc = 0;   ///< --batch-mtp: the proposals its windows checked / kept since the admission (BDONE's drafts=, #5890)
             strata::core::SlotHold hold;   ///< GEN / BGEN hold=N:ID (the server's thinking budget): the slot ends with BDONE "hold" after N emitted tokens unless ID came first
             Clock::time_point t0;
@@ -17720,11 +17733,49 @@ int main(int argc, char** argv) {
             }
             // --kv-pool: ensure every active slot has mapped slabs & VMM chunks for its next token(s).
             // Fast path: 0 extra slabs & 0 extra VMM chunks (2 integer compares). On budget exhaustion,
-            // reclaim idle batch slots & idle owner 0 first, then LIFO-preempt the most recently admitted
-            // active slot (BDONE <v> <prod> preempt) so the oldest request always finishes without thrashing.
-            // If a single slot alone exceeds the entire pool budget, end ONLY that slot (BDONE kvpool_full)
-            // — never exit the engine.
+            // reclaim idle batch slots & idle owner 0 first, then preempt according to STRATA_KVPOOL_PREEMPT
+            // (default: cheapest-to-recompute first with resume guard + aging; STRATA_KVPOOL_PREEMPT=lifo
+            // restores newest-first). If a single slot alone exceeds the entire pool budget, end ONLY
+            // that slot (BDONE kvpool_full) — never exit the engine.
             if (kv_pool_mgr.initialized()) {
+                static const strata::core::KvPoolPreemptPolicy kvpool_preempt_policy = [] {
+                    const char* e = std::getenv("STRATA_KVPOOL_PREEMPT");
+                    if (e != nullptr && e[0] != '\0') {
+                        std::string s(e);
+                        for (char& ch : s) ch = (char) std::tolower((unsigned char) ch);
+                        if (s == "lifo" || s == "0" || s == "old")
+                            return strata::core::KvPoolPreemptPolicy::lifo;
+                    }
+                    return strata::core::KvPoolPreemptPolicy::cheapest;
+                }();
+                static const int64_t kvpool_resume_guard = [] {
+                    const char* e = std::getenv("STRATA_KVPOOL_RESUME_GUARD");
+                    return e != nullptr && e[0] != '\0' ? std::max<int64_t>(0, std::atoll(e)) : (int64_t) 64;
+                }();
+                static const int kvpool_max_preempts = [] {
+                    const char* e = std::getenv("STRATA_KVPOOL_MAX_PREEMPTS");
+                    return e != nullptr && e[0] != '\0' ? std::max<int>(0, std::atoi(e)) : 2;
+                }();
+                auto slot_cached_prefix = [&](const BSlot& sl) -> int64_t {
+                    if (o.prompt_cache <= 0 || sl.img || sl.ids.empty()) return 0;
+                    int64_t cached = 0;
+                    if (conversations.enabled()) {
+                        static const std::vector<ImgKey> no_imgs;
+                        cached = std::max<int64_t>(cached, conversations.best(sl.ids, no_imgs, sl.cvec).tokens);
+                    }
+                    if (live_ok && cvec_cached == sl.cvec && live_imgs.empty()) {
+                        auto match_prefix = [&](const std::vector<int32_t>& pre) -> int64_t {
+                            const size_t L = pre.size();
+                            if (L == 0 || L >= sl.ids.size()) return 0;
+                            return std::equal(pre.begin(), pre.end(), sl.ids.begin()) ? (int64_t) L : 0;
+                        };
+                        cached = std::max<int64_t>(cached, match_prefix(live));
+                        for (const ConvCheckpoint& c : checks) {
+                            if (c.imgs.empty()) cached = std::max<int64_t>(cached, match_prefix(c.ids));
+                        }
+                    }
+                    return std::min<int64_t>(cached, sl.p);
+                };
                 for (size_t b0 = 0; b0 < bs.size(); ++b0) {
                     if (!bs[b0].active) continue;
                     const int b = (int) b0;
@@ -17734,18 +17785,32 @@ int main(int argc, char** argv) {
                     if (need.extra_slabs == 0 && need.extra_vmm_chunks == 0) continue;
                     std::string perr;
                     while (!kvpool_ensure_with_reclaim(b + 1, need_pos, b, /*can_reclaim_solo=*/!in_prompt_read, perr, /*gdn_zero=*/false)) {
-                        // LIFO preemption: pick the most recently admitted active slot (highest admit_seq;
-                        // tie-break highest slot id). Including `b` itself guarantees the oldest running
-                        // request is never ping-ponged by a newer arrival.
-                        int victim = -1;
-                        int n_active = 0;
+                        const auto cur_st = kv_pool_mgr.stats();
+                        const auto cur_need = kv_pool_mgr.compute_need(b + 1, need_pos);
+                        const int64_t free_slabs = std::max<int64_t>(0, cur_st.budget_slabs - cur_st.used_slabs);
+                        const int64_t free_vmm = std::max<int64_t>(0, cur_st.budget_vmm_chunks - cur_st.used_vmm_chunks);
+                        const int64_t short_slabs = std::max<int64_t>(0, cur_need.extra_slabs - free_slabs);
+                        const int64_t short_vmm = std::max<int64_t>(0, cur_need.extra_vmm_chunks - free_vmm);
+                        std::vector<strata::core::KvPoolPreemptCandidate> cands;
+                        cands.reserve(bs.size());
                         for (int u = 0; u < (int) bs.size(); ++u) {
-                            if (!bs[(size_t) u].active) continue;
-                            ++n_active;
-                            if (victim < 0 || bs[(size_t) u].admit_seq > bs[(size_t) victim].admit_seq ||
-                                (bs[(size_t) u].admit_seq == bs[(size_t) victim].admit_seq && u > victim))
-                                victim = u;
+                            const BSlot& us = bs[(size_t) u];
+                            if (!us.active) continue;
+                            strata::core::KvPoolPreemptCandidate c;
+                            c.slot = u;
+                            c.admit_seq = us.admit_seq;
+                            c.pos = us.p;
+                            c.cached_prefix = slot_cached_prefix(us);
+                            c.recompute_cost = std::max<int64_t>(1, us.p - c.cached_prefix);
+                            c.slabs = kv_pool_mgr.host_slabs_mapped(u + 1);
+                            c.vmm_chunks = (kv_pool_mgr.gdn_mapped(u + 1) ? kv_pool_mgr.gdn_vmm_chunks() : 0) +
+                                           kv_pool_mgr.idx_chunks_mapped(u + 1) * kv_pool_mgr.n_qsa();
+                            c.produced = us.produced;
+                            c.preempt_count = us.preempt_count;
+                            c.is_grower = (u == b);
+                            cands.push_back(c);
                         }
+                        const int n_active = (int) cands.size();
                         if (n_active <= 1 && !in_prompt_read) {
                             // Only slot b is active and all idle owners have been reclaimed: slot b alone
                             // exceeds the pool budget. Fail ONLY slot b cleanly without exiting the engine.
@@ -17766,6 +17831,15 @@ int main(int argc, char** argv) {
                             std::fflush(stdout);
                             break;
                         }
+                        const auto decision = strata::core::kv_pool_pick_victim(
+                            cands, short_slabs, short_vmm, kvpool_preempt_policy,
+                            kvpool_resume_guard, kvpool_max_preempts);
+                        const int victim = decision.victim;
+                        if (victim < 0) break;
+                        strata::core::KvPoolPreemptCandidate vinfo{};
+                        for (const auto& c : cands) {
+                            if (c.slot == victim) { vinfo = c; break; }
+                        }
                         BSlot& vs = bs[(size_t) victim];
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - vs.t0).count();
                         const int64_t vprod = vs.produced;
@@ -17778,8 +17852,12 @@ int main(int argc, char** argv) {
                         vs.checks.clear();
                         const int64_t freed = kv_pool_mgr.release_owner(victim + 1, main_cs);
                         kv_pool_mgr.record_preemption();
-                        std::fprintf(stderr, "strata kv-pool: preempted slot %d (pos=%lld, produced=%lld, freed=%lld slabs) for slot %d (pos=%lld)\n",
-                                     victim, (long long) vpos, (long long) vprod, (long long) freed, b, (long long) bs[b0].p);
+                        std::fprintf(stderr,
+                                     "strata kv-pool: preempted slot %d (policy=%s, pos=%lld, cost=%lld, cached=%lld, preempts=%d, produced=%lld, freed=%lld slabs, %lld vmm) for slot %d (pos=%lld, need=%lld slabs, %lld vmm)\n",
+                                     victim, decision.reason, (long long) vpos, (long long) vinfo.recompute_cost,
+                                     (long long) vinfo.cached_prefix, vinfo.preempt_count, (long long) vprod,
+                                     (long long) freed, (long long) vinfo.vmm_chunks,
+                                     b, (long long) bs[b0].p, (long long) short_slabs, (long long) short_vmm);
                         std::printf("BDONE %d %lld preempt %.1f\n", victim, (long long) vprod, ms);
                         std::fflush(stdout);
                         if (victim == b) break;
@@ -19520,6 +19598,7 @@ int main(int argc, char** argv) {
             // slot_read=1 (BGEN): the server takes DONE and BADM without a token, so the turn may be read in its slot
             // (STRATA_SLOT_READ, below).  Absent = the admission's first token on the main sessions, as before.
             bool req_slot_read = false;
+            int req_preempts = 0;   // preempts=K (BGEN): prior --kv-pool preemptions of this request (resume guard & aging)
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -19574,6 +19653,7 @@ int main(int argc, char** argv) {
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "preempts") req_preempts = std::max(0, std::atoi(tok.c_str() + eq + 1));
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -20104,6 +20184,7 @@ int main(int argc, char** argv) {
                     sl.active = true;
                     sl.admit_seq = ++kvpool_seq;
                     sl.last_used_seq = sl.admit_seq;
+                    sl.preempt_count = req_preempts;
                     sl.x = (int32_t) ids[(size_t) rd_from];
                     sl.p = rd_from;
                     sl.max_new = admit_max_new;
@@ -24684,6 +24765,7 @@ int main(int argc, char** argv) {
                     sl.active = true;
                     sl.admit_seq = ++kvpool_seq;
                     sl.last_used_seq = sl.admit_seq;
+                    sl.preempt_count = req_preempts;
                     sl.x = x;
                     sl.p = p;
                     sl.produced = 1;

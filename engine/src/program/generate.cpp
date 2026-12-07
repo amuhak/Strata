@@ -17823,7 +17823,10 @@ int main(int argc, char** argv) {
                             cands.push_back(c);
                         }
                         const int n_active = (int) cands.size();
-                        if (n_active <= 1 && !in_prompt_read) {
+                        const bool alone_exceeds = (n_active == 1) &&
+                            (cands[0].slabs + cur_need.extra_slabs > cur_st.budget_slabs ||
+                             cands[0].vmm_chunks + cur_need.extra_vmm_chunks > cur_st.budget_vmm_chunks);
+                        if (n_active <= 1 && (!in_prompt_read || alone_exceeds)) {
                             // Only slot b is active and all idle owners have been reclaimed: slot b alone
                             // exceeds the pool budget. Fail ONLY slot b cleanly without exiting the engine.
                             BSlot& vs = bs[b0];
@@ -21918,28 +21921,51 @@ int main(int argc, char** argv) {
                         used.push_back(&c);
                     }
                     if (segs.size() < 2) return sp.run(lead.tokens, lead.n, lead.pos0, ce);
-                    for (const CoReq* c : used) {
+                    std::vector<PSeg> ready_segs;
+                    ready_segs.push_back(lead);
+                    std::vector<const CoReq*> ready_used;
+                    for (size_t ui = 0; ui < used.size(); ++ui) {
+                        const CoReq* c = used[ui];
                         park_slot(c->slot);   // the conversation the slot holds, before this read overwrites it
+                        if (kv_pool_mgr.initialized()) {
+                            // Trim any prior owner mapping and map slabs + VMM for this follower before prefill writes it.
+                            kvpool_release_slot(c->slot);
+                            std::string ferr;
+                            const int64_t fneed = std::min<int64_t>(o.max_context, (int64_t) c->ids.size() + 16);
+                            if (!kvpool_ensure_with_reclaim(c->slot + 1, fneed, -1, /*can_reclaim_solo=*/false, ferr,
+                                                            /*gdn_zero=*/true)) {
+                                kvpool_release_slot(c->slot);
+                                std::fprintf(stderr, "strata kv-pool: skipping co-read for slot %d (%s)\n",
+                                             c->slot, ferr.c_str());
+                                continue;
+                            }
+                        }
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
                             const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                             strata::core::session_zero(*bslot_ss[k][(size_t) c->slot], g, nullptr, nullptr);
                             cudaDeviceSynchronize();
                         }
                         bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
+                        ready_segs.push_back(segs[ui + 1]);
+                        ready_used.push_back(c);
                     }
+                    if (ready_segs.size() < 2) return sp.run(lead.tokens, lead.n, lead.pos0, ce);
                     const auto tco = Clock::now();
                     std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
-                                 used.size(), (long long) lead.n);
+                                 ready_used.size(), (long long) lead.n);
                     std::fflush(stderr);
-                    if (!sp.run_multi(segs, ce)) {
+                    if (!sp.run_multi(ready_segs, ce)) {
+                        if (kv_pool_mgr.initialized()) {
+                            for (const CoReq* c : ready_used) kvpool_release_slot(c->slot);
+                        }
                         if (ce.rfind("prefill: multi-prompt read declined", 0) == 0) {   // nothing was read: the usual run
-                            std::fprintf(stderr, "strata batch: co-read of %zu prompt(s) declined (%s)\n", used.size(), ce.c_str());
+                            std::fprintf(stderr, "strata batch: co-read of %zu prompt(s) declined (%s)\n", ready_used.size(), ce.c_str());
                             ce.clear();
                             return sp.run(lead.tokens, lead.n, lead.pos0, ce);
                         }
                         return false;
                     }
-                    for (const CoReq* c : used) {
+                    for (const CoReq* c : ready_used) {
                         BSlot& sl = bs[(size_t) c->slot];
                         sl = BSlot{};
                         sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
@@ -21951,7 +21977,7 @@ int main(int argc, char** argv) {
                     }
                     std::fflush(stdout);
                     std::fprintf(stderr, "strata batch: co-read: %zu more prompt(s) read in the same pass as this request's %lld tokens "
-                                         "(%.0f ms)\n", used.size(), (long long) lead.n,
+                                         "(%.0f ms)\n", ready_used.size(), (long long) lead.n,
                                  std::chrono::duration<double, std::milli>(Clock::now() - tco).count());
                     return true;
                 };
@@ -21983,7 +22009,7 @@ int main(int argc, char** argv) {
                 }();
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
                     if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
-                        !req_imgs.empty() || kvg.on)
+                        !req_imgs.empty() || kvg.on || kv_pool_mgr.initialized())
                         return run(q, r);
                     std::atomic<bool> done{false};
                     bool read_ok = false;
@@ -24544,12 +24570,20 @@ int main(int argc, char** argv) {
             }
             if (drive.d.fs) std::fprintf(stderr, "strata serve: %s\n", drive.d.fs->report().c_str());
             if (!cancelled) {
-                // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
-                // (the checkpoints taken while reading it are still good)
-                live.swap(consumed);
-                live_imgs = imgs_below(req_imgs, (int64_t) live.size());
-                live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
-                if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
+                if (kv_pool_mgr.initialized() && yielded_at >= 0) {
+                    // BYIELD moved owner 0's pooled VMM chunks & host KV slabs to yielded_slot: owner 0 is now empty.
+                    live_ok = false;
+                    live.clear();
+                    live_imgs.clear();
+                    checks.clear();
+                } else {
+                    // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
+                    // (the checkpoints taken while reading it are still good)
+                    live.swap(consumed);
+                    live_imgs = imgs_below(req_imgs, (int64_t) live.size());
+                    live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
+                    if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
+                }
             } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
                        pp_reached <= (int64_t) cur.size()) {
                 // #1620: stopped between two windows (or before the first token was read): the session is exactly at
@@ -24916,13 +24950,13 @@ int main(int argc, char** argv) {
                 }
                 std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
                 if (kv_pool_mgr.initialized()) {
-                    if (cont) {
-                        // Owner 0 handed off its VMM chunks & host KV slabs to admit_slot: mark solo empty.
+                    if (cont || yielded_at >= 0) {
+                        // Owner 0 handed off its VMM chunks & host KV slabs to admit_slot or yielded_slot: mark solo empty.
                         live_ok = false;
                         live.clear();
                         live_imgs.clear();
                         checks.clear();
-                    } else if (yielded_at < 0 && (cancelled || o.prompt_cache == 0)) {
+                    } else if (cancelled || o.prompt_cache == 0) {
                         kvpool_release_solo();
                     } else if (live_ok) {
                         solo_last_used_seq = ++kvpool_seq;
@@ -24936,9 +24970,14 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 admit_slot = -1;
             } else if (kv_pool_mgr.initialized()) {
-                if (cancelled || o.prompt_cache == 0) {
+                if (yielded_at >= 0) {
+                    live_ok = false;
+                    live.clear();
+                    live_imgs.clear();
+                    checks.clear();
+                } else if (cancelled || o.prompt_cache == 0) {
                     kvpool_release_solo();
-                } else {
+                } else if (live_ok) {
                     solo_last_used_seq = ++kvpool_seq;
                 }
             }

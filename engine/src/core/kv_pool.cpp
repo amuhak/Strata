@@ -107,7 +107,12 @@ bool KvPoolManager::init(const ModelGeometry& g, const KvPoolConfig& cfg, std::s
     }
     pooled_rows_ = cfg_.max_cells / sh_.idx_block + 2;
     max_slabs_per_owner_ = (n_pages_ + slab_blocks_ - 1) / slab_blocks_;
-    budget_slabs_ = std::max<int64_t>(1, (cfg_.budget_tokens + cfg_.slab_tokens - 1) / cfg_.slab_tokens);
+    if (cfg_.budget_tokens < cfg_.slab_tokens) {
+        err = "kv-pool: --kv-pool-tokens (" + std::to_string(cfg_.budget_tokens) +
+              ") must be at least one slab (" + std::to_string(cfg_.slab_tokens) + " tokens)";
+        return false;
+    }
+    budget_slabs_ = (cfg_.budget_tokens + cfg_.slab_tokens - 1) / cfg_.slab_tokens;
 
     vmm_gran_ = vmm_granularity();
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +

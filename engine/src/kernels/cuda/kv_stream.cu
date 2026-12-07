@@ -660,8 +660,13 @@ void kv_stream_resolve_shared(const SharedKvResolve& r, const int32_t* ids, cons
                               const QsaShapes& s, void* stream) {
     if (r.ng <= 0) return;
     if (r.ng > kKvResolveMaxGroups || r.map.n_slots < RT) {
-        std::fprintf(stderr, "kv_stream_resolve_shared: invalid ng=%d or n_slots=%lld\n", r.ng, (long long) r.map.n_slots);
-        std::exit(1);
+        std::fprintf(stderr, "kv_stream_resolve_shared: invalid ng=%d or n_slots=%lld; flagging overflow\n",
+                     r.ng, (long long) r.map.n_slots);
+        if (r.map.host_overflow != nullptr && r.map.n_owners > 0) {
+            (void) cudaMemsetAsync(r.map.host_overflow, 1, (size_t) r.map.n_owners * sizeof(int32_t),
+                                   (cudaStream_t) stream);
+        }
+        return;
     }
     SharedResolveArgs ra{};
     ra.map = r.map;

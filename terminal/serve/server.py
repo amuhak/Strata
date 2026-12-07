@@ -9764,8 +9764,17 @@ def _kv_pool_will_activate(cfg: dict, args: list[str], backend: str | None = Non
     max_ctx = _int_arg("--max-context", 0)
     if kv_res <= 0:
         return False
+    res_min = 4096
+    rm_env = env.get("STRATA_KV_RESIDENT_MIN")
+    if rm_env is not None and str(rm_env).strip() != "":
+        try:
+            rm_val = int(str(rm_env).strip())
+            if rm_val >= 1024:
+                res_min = rm_val
+        except ValueError:
+            pass
     # Match KvPoolManager::init page_size=4 rounding (n_slots >= n_pages fails init and falls back).
-    if max_ctx > 0 and ((max(kv_res, 4096) + 3) // 4) >= ((max_ctx + 3) // 4):
+    if max_ctx > 0 and ((max(kv_res, res_min) + 3) // 4) >= ((max_ctx + 3) // 4):
         return False
     return True
 

@@ -663,8 +663,17 @@ void kv_stream_resolve_shared(const SharedKvResolve& r, const int32_t* ids, cons
         std::fprintf(stderr, "kv_stream_resolve_shared: invalid ng=%d or n_slots=%lld; flagging overflow\n",
                      r.ng, (long long) r.map.n_slots);
         if (r.map.host_overflow != nullptr && r.map.n_owners > 0) {
-            (void) cudaMemsetAsync(r.map.host_overflow, 1, (size_t) r.map.n_owners * sizeof(int32_t),
-                                   (cudaStream_t) stream);
+            if (r.ng > 0 && r.ng <= kKvResolveMaxGroups) {
+                for (int i = 0; i < r.ng; ++i) {
+                    const int ow = r.owner[i];
+                    if (ow >= 0 && ow < r.map.n_owners) {
+                        (void) cudaMemsetAsync(r.map.host_overflow + ow, 1, sizeof(int32_t), (cudaStream_t) stream);
+                    }
+                }
+            } else {
+                (void) cudaMemsetAsync(r.map.host_overflow, 1, (size_t) r.map.n_owners * sizeof(int32_t),
+                                       (cudaStream_t) stream);
+            }
         }
         return;
     }

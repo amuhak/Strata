@@ -17823,9 +17823,15 @@ int main(int argc, char** argv) {
                             cands.push_back(c);
                         }
                         const int n_active = (int) cands.size();
+                        const int64_t solo_slabs = in_prompt_read ? kv_pool_mgr.host_slabs_mapped(0) : 0;
+                        const int64_t solo_vmm = in_prompt_read
+                            ? ((kv_pool_mgr.gdn_mapped(0) ? kv_pool_mgr.gdn_vmm_chunks() : 0) +
+                               kv_pool_mgr.idx_chunks_mapped(0) * kv_pool_mgr.n_qsa())
+                            : 0;
                         const bool alone_exceeds = (n_active == 1) &&
-                            (cands[0].slabs + cur_need.extra_slabs > cur_st.budget_slabs ||
-                             cands[0].vmm_chunks + cur_need.extra_vmm_chunks > cur_st.budget_vmm_chunks);
+                            ((cands[0].slabs + solo_slabs + cur_need.extra_slabs > cur_st.budget_slabs) ||
+                             (cands[0].vmm_chunks + solo_vmm + cur_need.extra_vmm_chunks > cur_st.budget_vmm_chunks) ||
+                             (short_slabs == 0 && short_vmm == 0));
                         if (n_active <= 1 && (!in_prompt_read || alone_exceeds)) {
                             // Only slot b is active and all idle owners have been reclaimed: slot b alone
                             // exceeds the pool budget. Fail ONLY slot b cleanly without exiting the engine.

@@ -139,10 +139,13 @@ bool KvPoolManager::init(const ModelGeometry& g, const KvPoolConfig& cfg, std::s
         run_block_bytes_[1] = blk_rows * (uint64_t) sh_.head_dim;
         run_block_bytes_[2] = blk_rows * (uint64_t) (sh_.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
         run_block_bytes_[3] = run_block_bytes_[2];
-    } else {
+    } else if (cfg_.kv_format == strata::kernels::kKvF16) {
         run_count_ = 2;
         run_block_bytes_[0] = blk_rows * (uint64_t) sh_.head_dim * 2;
         run_block_bytes_[1] = run_block_bytes_[0];
+    } else {
+        err = "kv-pool: unsupported kv_format (" + std::to_string(cfg_.kv_format) + ")";
+        return false;
     }
     slab_layer_bytes_ = 0;
     for (int a = 0; a < run_count_; ++a)
